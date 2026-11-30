@@ -124,19 +124,32 @@ defmodule ABSmartly.Types do
         assignment_rules: assignment_rules(map),
         custom_field_values: map["customFieldValues"],
         holdout_ids: holdout_ids(map["holdoutIds"]),
-        holdout_type: if(is_binary(map["holdoutType"]), do: map["holdoutType"]),
-        randomization_type: string_or_nil(map["randomizationType"]),
-        switchback_clusters: switchback_clusters(map),
-        switchback_cluster_values: switchback_cluster_values(map["switchbackClusterValues"]),
-        switchback_start_at: integer_or_nil(map["switchbackStartAt"]),
-        switchback_period_ms: integer_or_nil(map["switchbackPeriodMs"]),
-        switchback_carryover_duration_ms: integer_or_nil(map["switchbackCarryoverDurationMs"]),
-        switchback_burn_in_duration_ms: integer_or_nil(map["switchbackBurnInDurationMs"]),
-        switchback_burn_out_duration_ms: integer_or_nil(map["switchbackBurnOutDurationMs"]),
-        switchback_design_type: string_or_nil(map["switchbackDesignType"]),
-        switchback_estimand: string_or_nil(map["switchbackEstimand"])
+        holdout_type: if(is_binary(map["holdoutType"]), do: map["holdoutType"])
+      }
+      |> put_randomization(map)
+    end
+
+    # The collector sends the switchback fields with a `randomizationType`.
+    # Without one the experiment is a unit experiment and they stay nil, so a
+    # payload without switchbacks decodes as in 1.0.0.
+    defp put_randomization(experiment, %{"randomizationType" => type} = map)
+         when not is_nil(type) do
+      %{
+        experiment
+        | randomization_type: string_or_nil(type),
+          switchback_clusters: switchback_clusters(map),
+          switchback_cluster_values: switchback_cluster_values(map["switchbackClusterValues"]),
+          switchback_start_at: integer_or_nil(map["switchbackStartAt"]),
+          switchback_period_ms: integer_or_nil(map["switchbackPeriodMs"]),
+          switchback_carryover_duration_ms: integer_or_nil(map["switchbackCarryoverDurationMs"]),
+          switchback_burn_in_duration_ms: integer_or_nil(map["switchbackBurnInDurationMs"]),
+          switchback_burn_out_duration_ms: integer_or_nil(map["switchbackBurnOutDurationMs"]),
+          switchback_design_type: string_or_nil(map["switchbackDesignType"]),
+          switchback_estimand: string_or_nil(map["switchbackEstimand"])
       }
     end
+
+    defp put_randomization(experiment, _map), do: experiment
 
     # Like an unknown field, a switchback field of an unexpected type never
     # fails the context: it is nil, which makes a switchback unservable.

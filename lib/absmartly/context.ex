@@ -488,7 +488,7 @@ defmodule ABSmartly.Context do
       state
       | data: context_data,
         switchbacks: switchbacks,
-        switchback_slots: Map.take(state.switchback_slots, Map.keys(switchbacks)),
+        switchback_slots: retained_switchback_slots(state.switchback_slots, switchbacks),
         switchback_generation: generation,
         ready: true,
         variable_index: var_index,
@@ -1171,7 +1171,7 @@ defmodule ABSmartly.Context do
   # Switchback candidates are served for their period, all at one clock
   # reading per lookup; without switchbacks the clock is not read.
   defp do_variable_value(state, key, default_value, queue_exposure) do
-    now = if state.switchbacks == %{}, do: nil, else: now_millis(state)
+    now = if map_size(state.switchbacks) == 0, do: nil, else: now_millis(state)
 
     {winner, state} =
       variable_winner(state, Map.get(state.variable_index, key, []), queue_exposure, now)
@@ -1197,7 +1197,16 @@ defmodule ABSmartly.Context do
 
   defp variable_winner(state, experiments, queue_exposure, now) do
     Enum.reduce_while(experiments, {nil, state}, fn exp, {fallback, acc} ->
-      {assignment, period, acc} = variable_candidate(acc, exp, now)
+      # A switchback candidate is served for its period; holdouts never cover
+      # it, so it has no holdout arms and no missing-unit decision to mark.
+      {assignment, period, acc} =
+        if is_map_key(acc.switchbacks, exp.name) do
+          {%{assignment: assignment}, period, acc} = switchback_assign(acc, exp, now)
+          {assignment, period, acc}
+        else
+          {assignment, acc} = get_or_assign(acc, exp)
+          {assignment, :unit, mark_variable_unassigned(acc, exp, assignment)}
+        end
 
       acc =
         if queue_exposure,
@@ -1215,20 +1224,6 @@ defmodule ABSmartly.Context do
           {:cont, {fallback, acc}}
       end
     end)
-  end
-
-  # A switchback candidate is served for its period; holdouts never cover it,
-  # so it has no holdout arms and no missing-unit decision to mark. Without
-  # switchbacks the guard is a single empty-map check.
-  defp variable_candidate(state, experiment, now)
-       when is_map_key(state.switchbacks, experiment.name) do
-    {%{assignment: assignment}, period, state} = switchback_assign(state, experiment, now)
-    {assignment, period, state}
-  end
-
-  defp variable_candidate(state, experiment, _now) do
-    {assignment, state} = get_or_assign(state, experiment)
-    {assignment, :unit, mark_variable_unassigned(state, experiment, assignment)}
   end
 
   # A candidate passed over because its unit is missing is decided again once
@@ -1627,7 +1622,7 @@ defmodule ABSmartly.Context do
         # Slots of experiments that are no longer switchbacks are released;
         # a switchback that returns gets a new generation, so none of them
         # could be served again.
-        switchback_slots: Map.take(state.switchback_slots, Map.keys(switchbacks)),
+        switchback_slots: retained_switchback_slots(state.switchback_slots, switchbacks),
         switchback_generation: generation
     }
 
@@ -2053,8 +2048,12 @@ defmodule ABSmartly.Context do
   # Without parsed rules there is nothing to resolve, so the evaluation map is
   # not needed.
   defp resolve_rule(state, experiment, pinned_missing) do
-    uid = if pinned_missing, do: nil, else: Map.get(state.units, unit_type(experiment))
-    cached_rule(state, experiment, uid)
+    if is_map_key(state.rules_cache, experiment.name) do
+      uid = if pinned_missing, do: nil, else: Map.get(state.units, unit_type(experiment))
+      cached_rule(state, experiment, uid)
+    else
+      {nil, false}
+    end
   end
 
   # The experiment's parsed rules resolved for `uid`, the unit a split rule
@@ -2269,11 +2268,12 @@ defmodule ABSmartly.Context do
   defp parse_audience(audience) when is_map(audience), do: audience
   defp parse_audience(_), do: nil
 
-  # A switchback passes its serving unit and the clock reading that chose
-  # its period; a unit experiment is exposed under its unit type, now.
-  defp create_exposure(state, experiment, assignment, unit_and_time \\ nil) do
-    {unit_type, exposed_at} = unit_and_time || {unit_type(experiment), now_millis(state)}
+  # A unit experiment is exposed under its unit type, now; a switchback under
+  # its serving unit, at the clock reading that chose its period.
+  defp create_exposure(state, experiment, assignment),
+    do: create_exposure(experiment, assignment, unit_type(experiment), now_millis(state))
 
+  defp create_exposure(experiment, assignment, unit_type, exposed_at) do
     %Types.Exposure{
       id: experiment.id,
       name: experiment.name,
@@ -2563,8 +2563,9 @@ defmodule ABSmartly.Context do
   # removed or becomes a unit experiment, so returning to an identical
   # definition later starts a new generation too.
   defp build_switchback_index(experiments, previous, generation) do
-    Enum.reduce(experiments, {%{}, generation}, fn experiment, {index, generation} ->
-      if switchback?(experiment) do
+    for %{randomization_type: "switchback"} = experiment <- experiments,
+        reduce: {%{}, generation} do
+      {index, generation} ->
         # An allow-list that is not a list makes the configuration
         # unreadable, like an unreadable cluster map.
         sources =
@@ -2590,11 +2591,11 @@ defmodule ABSmartly.Context do
           end
 
         {Map.put(index, experiment.name, info), generation}
-      else
-        {index, generation}
-      end
-    end)
+    end
   end
+
+  defp retained_switchback_slots(slots, _switchbacks) when map_size(slots) == 0, do: slots
+  defp retained_switchback_slots(slots, switchbacks), do: Map.take(slots, Map.keys(switchbacks))
 
   # Everything that maps periods or clusters to variants: id, iteration, the
   # ordered cluster map, the allow-list, the anchor, the period and the
@@ -2885,7 +2886,7 @@ defmodule ABSmartly.Context do
         else:
           enqueue_exposure(
             state,
-            create_exposure(state, experiment, slot.assignment, {slot.unit_type, now})
+            create_exposure(experiment, slot.assignment, slot.unit_type, now)
           )
     end
   end
@@ -2928,7 +2929,10 @@ defmodule ABSmartly.Context do
       else: name
   end
 
-  defp now_millis(state), do: read_clock(state.clock)
+  # Matched on the state, so an exposure without a clock seam reads the
+  # system clock in one call, as 1.0.0 did.
+  defp now_millis(%{clock: nil}), do: System.system_time(:millisecond)
+  defp now_millis(%{clock: clock}), do: clock.()
 
   defp read_clock(nil), do: System.system_time(:millisecond)
   defp read_clock(clock), do: clock.()
