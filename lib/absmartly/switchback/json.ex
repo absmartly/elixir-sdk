@@ -14,7 +14,7 @@ defmodule ABSmartly.Switchback.Json do
   keeps its first value, and every other field of an experiment (its
   variants, applications and their metadata), whatever keys they hold. A
   body without an experiment `switchbackClusters` is decoded once, by
-  `Jason.decode/1`.
+  `Jason.decode/1`, and only its experiments' keys are then checked.
 
   Use it when you fetch context data yourself and pass it to
   `ABSmartly.Types.ContextData.from_map/1`.
@@ -25,54 +25,21 @@ defmodule ABSmartly.Switchback.Json do
   ordered.
   """
   def decode(body) when is_binary(body) do
-    with {:ok, decoded} <- decode_plain(body) do
+    with {:ok, decoded} <- Jason.decode(body) do
       if clusters_present?(decoded) do
         with {:ok, ordered} <- Jason.decode(body, objects: :ordered_objects),
              do: {:ok, normalize(ordered)}
       else
-        {:ok, plain(decoded)}
+        {:ok, decoded}
       end
     end
   end
 
-  defp plain({:plain, decoded}), do: decoded
-  defp plain(decoded), do: decoded
-
-  # Tags the result {:plain, decoded} when the body has no switchbackClusters
-  # key, so the walk is skipped. A body with an escape may spell the key with
-  # escapes, so its keys are checked as they are decoded, in the same pass.
-  defp decode_plain(body) do
-    if :binary.match(body, "switchbackClusters") != :nomatch do
-      Jason.decode(body)
-    else
-      key = {__MODULE__, :seen}
-      Process.delete(key)
-
-      result =
-        Jason.decode(body,
-          keys: fn
-            "switchbackClusters" = k ->
-              Process.put(key, true)
-              k
-
-            k ->
-              k
-          end
-        )
-
-      seen = Process.delete(key)
-
-      with {:ok, decoded} <- result,
-           do: {:ok, if(seen, do: decoded, else: {:plain, decoded})}
-    end
-  end
-
   # Whether an experiment of the context data carries a switchbackClusters
-  # object. Every such object takes the ordered decode, whatever its size, so
-  # a repeated member resolves the same way whether or not another experiment
-  # has clusters.
-  defp clusters_present?({:plain, _decoded}), do: false
-
+  # object, looking only at the experiments (Jason has already unescaped a
+  # key spelled with escapes). Every such object takes the ordered decode,
+  # whatever its size, so a repeated member resolves the same way whether or
+  # not another experiment has clusters.
   defp clusters_present?(%{} = body) do
     Enum.any?([body, body["data"]], fn
       %{"experiments" => experiments} when is_list(experiments) ->

@@ -50,6 +50,53 @@ defmodule ABSmartly.Switchback.JsonWorkTest do
     refute_received {:trace, _, :call, {Json, :normalize, _}}
   end
 
+  # A body without switchbackClusters is decoded once, by Jason.decode/1
+  # with no options (no per-key callback), whether or not it has escapes.
+  test "a body without switchbackClusters is decoded once, with no options" do
+    Code.ensure_loaded!(Json)
+    plain = Jason.encode!(%{"experiments" => [%{"id" => 1, "name" => "e"}]})
+    escaped = ~s({"experiments":[{"id":1,"name":"\\u00e9"}]})
+
+    for body <- [plain, escaped] do
+      assert decode_calls(body) == [{Jason, :decode, [body, []]}]
+    end
+
+    assert Json.decode(plain) == Jason.decode(plain)
+    assert Json.decode(escaped) == Jason.decode(escaped)
+  end
+
+  defp decode_calls(body) do
+    parent = self()
+    mfas = [{Jason, :decode, 2}]
+
+    worker =
+      spawn(fn ->
+        receive do
+          {:decode, text} -> send(parent, {:decoded, Json.decode(text)})
+        end
+      end)
+
+    :erlang.trace(worker, true, [:call, {:tracer, self()}])
+    for mfa <- mfas, do: :erlang.trace_pattern(mfa, true, [:local])
+
+    try do
+      send(worker, {:decode, body})
+      assert_receive {:decoded, {:ok, _}}
+    after
+      for mfa <- mfas, do: :erlang.trace_pattern(mfa, false, [:local])
+    end
+
+    collect_calls([])
+  end
+
+  defp collect_calls(calls) do
+    receive do
+      {:trace, _, :call, call} -> collect_calls([call | calls])
+    after
+      0 -> Enum.reverse(calls)
+    end
+  end
+
   defp assert_walk_calls(body) do
     parent = self()
 
@@ -71,8 +118,8 @@ defmodule ABSmartly.Switchback.JsonWorkTest do
     end
 
     calls = collect_ordered_walk_calls(0)
-    # The tagged plain result takes the single top-level clause; removing the
-    # fast-path skip makes this recurse through every decoded object.
+    # One check of the top-level object; a recursive walk would make this
+    # visit every decoded object.
     assert calls == 1
   end
 
