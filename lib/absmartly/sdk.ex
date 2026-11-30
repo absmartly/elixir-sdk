@@ -8,8 +8,6 @@ defmodule ABSmartly.SDK do
   - `create_context_with/4`: Uses pre-fetched data directly
   """
 
-  require Logger
-
   alias ABSmartly.{Context, HTTP, Types}
 
   @type t :: %__MODULE__{

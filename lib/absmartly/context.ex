@@ -2248,8 +2248,7 @@ defmodule ABSmartly.Context do
     end
   end
 
-  defp parse_audience(nil), do: nil
-  defp parse_audience(""), do: nil
+  # Only called with a set audience (build_indexes/1 skips nil and "").
   defp parse_audience("null"), do: nil
   defp parse_audience("{}"), do: %{}
 
