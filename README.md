@@ -586,7 +586,7 @@ end
 
 - **Switchback experiments** (see [Switchback Experiments](#switchback-experiments)), served by the collector's cluster rules exactly as in the Java SDK: the cluster value is read from the context attributes at each linked unit type's path, the variant follows the experiment's balanced schedule for the period, and one exposure is published per period under the serving unit. The cluster value is read once per period; changing a cluster attribute within a period is not supported, and the new value applies from the next period. Holdouts never apply to a switchback.
 - `ABSmartly.Types.ExperimentData` has new fields, all defaulting to `nil`: `randomization_type` (the `randomizationType` the collector sent), `switchback_clusters`, `switchback_cluster_values`, `switchback_start_at`, `switchback_period_ms`, `switchback_carryover_duration_ms`, `switchback_burn_in_duration_ms`, `switchback_burn_out_duration_ms`, `switchback_design_type` and `switchback_estimand` (read only for a switchback experiment). Payloads without switchbacks are handled exactly as before.
-- `ABSmartly.Switchback.Json.decode/1` decodes context JSON with each `switchbackClusters` kept in order, for context data you fetch yourself.
+- `ABSmartly.Switchback.Json.decode/1` decodes context JSON with each `switchbackClusters` kept in order, for context data you fetch yourself. `normalize/1` converts already ordered decoded context data to maps while preserving those cluster objects.
 
 #### Changed
 
