@@ -39,7 +39,7 @@ defmodule ABSmartly.CrossSDKScenariosTest do
   Replays the cross-SDK conformance scenarios for holdouts (203-227), custom
   assignment rules (230-239, 300-314, 324-330), the semver operators (240-245,
   315-319, 331-332), audience re-evaluation (246-247), system attributes
-  (248-253), blank client applications (322-323) and switchbacks (400-425:
+  (248-253), blank client applications (322-323) and switchbacks (400-426:
   the golden vectors, cluster serving, precedence and exposures; 421 is the
   ungated inertness baseline) against the real `ABSmartly.Context` API.
 
@@ -94,13 +94,13 @@ defmodule ABSmartly.CrossSDKScenariosTest do
 
   # Guards the vendored set: every scenario of the pinned ranges is present,
   # so dropping one while updating the fixture fails here.
-  test "the fixture has every scenario of 203-227, 230-253, 300-332 and 400-425" do
+  test "the fixture has every scenario of 203-227, 230-253, 300-332 and 400-426" do
     numbers =
       Enum.map(@scenarios, &(&1["name"] |> String.split(" ") |> hd() |> String.to_integer()))
 
     assert Enum.sort(numbers) ==
              Enum.to_list(203..227) ++
-               Enum.to_list(230..253) ++ Enum.to_list(300..332) ++ Enum.to_list(400..425)
+               Enum.to_list(230..253) ++ Enum.to_list(300..332) ++ Enum.to_list(400..426)
   end
 
   test "every holdout scenario runs" do
@@ -115,7 +115,7 @@ defmodule ABSmartly.CrossSDKScenariosTest do
     switchback_scenarios =
       Enum.filter(@scenarios, &(&1["name"] =~ " - Switchback - "))
 
-    assert length(switchback_scenarios) == 26
+    assert length(switchback_scenarios) == 27
 
     refute Enum.any?(
              switchback_scenarios,
@@ -180,6 +180,36 @@ defmodule ABSmartly.CrossSDKScenariosTest do
   defp shape(list) when is_list(list), do: Enum.map(list, &shape/1)
   defp shape(_scalar), do: :scalar
 
+  defp switchback_call(%{"action" => "switchbackAssign", "params" => p}) do
+    ABSmartly.Switchback.Assigner.assign(
+      cluster_unit(p),
+      java_long(p["periodIndex"]),
+      java_long(p["seed"]),
+      p["armCount"]
+    )
+  end
+
+  defp switchback_call(%{"action" => "switchbackPermutation", "params" => p}) do
+    base =
+      ABSmartly.Switchback.Assigner.base_hash(
+        cluster_unit(p),
+        java_long(p["cycleIndex"]),
+        java_long(p["seed"])
+      )
+
+    Tuple.to_list(ABSmartly.Switchback.Assigner.fisher_yates_permutation(p["armCount"], base))
+  end
+
+  defp cluster_unit(%{"clusterUnit" => unit}) when is_binary(unit), do: unit
+  defp cluster_unit(_params), do: raise(ArgumentError, "clusterUnit is required")
+
+  @long_range -0x8000000000000000..0x7FFFFFFFFFFFFFFF
+
+  defp java_long(text) do
+    value = String.to_integer(text)
+    if value in @long_range, do: value, else: raise(ArgumentError, "not a long: #{text}")
+  end
+
   # Both create the context from the scenario's data: the harness serves it
   # from its mock collector for createContext.
   defp run_step(%{"action" => create, "params" => params}, nil, scenario, events)
@@ -210,30 +240,17 @@ defmodule ABSmartly.CrossSDKScenariosTest do
   end
 
   # The pure-function switchback endpoints: 64-bit values travel as decimal
-  # strings.
-  defp run_step(%{"action" => "switchbackAssign", "params" => p}, ctx, _scenario, _events) do
-    result =
-      ABSmartly.Switchback.Assigner.assign(
-        p["clusterUnit"],
-        String.to_integer(p["periodIndex"]),
-        String.to_integer(p["seed"]),
-        p["armCount"]
-      )
-
-    {result, ctx}
+  # strings, read as a Java long. A step expecting HTTP 400 (the wrapper's
+  # invalid request) must be rejected: here the read or the call raises.
+  defp run_step(%{"action" => sb, "expect" => %{"status" => 400}} = step, ctx, _scenario, _events)
+       when sb in ["switchbackAssign", "switchbackPermutation"] do
+    assert_raise ArgumentError, fn -> switchback_call(step) end
+    {nil, ctx}
   end
 
-  defp run_step(%{"action" => "switchbackPermutation", "params" => p}, ctx, _scenario, _events) do
-    base =
-      ABSmartly.Switchback.Assigner.base_hash(
-        p["clusterUnit"],
-        String.to_integer(p["cycleIndex"]),
-        String.to_integer(p["seed"])
-      )
-
-    {Tuple.to_list(ABSmartly.Switchback.Assigner.fisher_yates_permutation(p["armCount"], base)),
-     ctx}
-  end
+  defp run_step(%{"action" => sb} = step, ctx, _scenario, _events)
+       when sb in ["switchbackAssign", "switchbackPermutation"],
+       do: {switchback_call(step), ctx}
 
   defp run_step(%{"action" => action, "params" => params}, ctx, _scenario, _events) do
     result =

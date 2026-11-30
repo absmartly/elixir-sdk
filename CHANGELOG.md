@@ -28,7 +28,7 @@ Adds switchback experiments. Every 1.0.0 public API and behavior is kept: experi
 ### Notes
 
 - **Caller constraint:** set a unit's cluster attributes before the first read of a switchback in a period. Changing a cluster attribute within a period is not supported: the cluster value read first is kept for the whole period and the new value applies from the next one. Assignment rules and audiences are still re-checked after `set_attribute/3`.
-- **Performance:** reads and assignments of experiments that are not switchbacks do the same work as in 1.0.0. A payload without switchbacks builds no switchback state, and its reads never read the clock or touch switchback slots. Measurements are in the release PR (#6).
+- **Performance** (measured against 1.0.0 with 50 experiments that are not switchbacks, Elixir 1.18/OTP 27): treatment and variable reads, first assignments and exposures do the same work as in 1.0.0 (equal reductions within 1%, equal time within noise), and a peek never reads the clock. Decoding a context response is within 2% of `Jason.decode/1`. Installing context data (create, `set_data/2`, refresh) walks the experiments once more to find switchbacks, about 1% more work per install. Measurements are in the release PR (#6).
 
 ## [1.0.0] - 2026-11-27
 
