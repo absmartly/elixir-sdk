@@ -102,6 +102,19 @@ defmodule ABSmartly.EvaluationWorkTest do
     end
   end
 
+  # A rule-free experiment resolves no rule on its first read, as in 1.0.0.
+  test "a first read of a rule-free experiment resolves no rule" do
+    ctx = start_context(for(i <- 1..10, do: experiment("plain_#{i}")), [])
+    rule = {Context, :cached_rule, 3}
+
+    counts =
+      count_calls(ctx, [rule], fn ->
+        for i <- 1..10, do: Context.treatment(ctx, "plain_#{i}")
+      end)
+
+    assert counts == %{rule => 0}
+  end
+
   test "overridden covered reads reuse the installed holdout index" do
     experiment = experiment("covered") |> Map.put("holdoutIds", [11])
     holdout = %{"id" => 11, "name" => "h", "seedHi" => 0, "seedLo" => 0, "split" => [1.0, 0.0]}

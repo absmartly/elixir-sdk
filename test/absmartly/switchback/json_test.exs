@@ -19,6 +19,22 @@ defmodule ABSmartly.Switchback.JsonTest do
     end
   end
 
+  # Every experiment is checked for clusters, so a switchback listed after a
+  # unit experiment (in the body or under `data`) keeps its order.
+  test "a switchback after a unit experiment keeps its cluster order" do
+    clusters = ~s({"switchbackClusters":{"user_id":"a","device_id":"b","session_id":"c"}})
+    experiments = ~s([{"name":"unit"},{"name":"other"},) <> clusters <> "]"
+
+    for body <- [~s({"experiments":#{experiments}}), ~s({"data":{"experiments":#{experiments}}})] do
+      {:ok, decoded} = Json.decode(body)
+      [_, _, sb] = (decoded["data"] || decoded)["experiments"]
+
+      assert sb["switchbackClusters"] == %Jason.OrderedObject{
+               values: [{"user_id", "a"}, {"device_id", "b"}, {"session_id", "c"}]
+             }
+    end
+  end
+
   test "a repeated key keeps its first position and its last value, as Jackson does" do
     body = ~s({"experiments":[{"switchbackClusters":{"b":"1","a":"2","b":"3"}}]})
     assert clusters_of(body) == %Jason.OrderedObject{values: [{"b", "3"}, {"a", "2"}]}

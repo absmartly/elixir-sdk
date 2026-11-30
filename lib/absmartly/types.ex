@@ -129,14 +129,13 @@ defmodule ABSmartly.Types do
       |> put_randomization(map)
     end
 
-    # The collector sends the switchback fields with a `randomizationType`.
-    # Without one the experiment is a unit experiment and they stay nil, so a
-    # payload without switchbacks decodes as in 1.0.0.
-    defp put_randomization(experiment, %{"randomizationType" => type} = map)
-         when not is_nil(type) do
+    # The switchback fields are read only for a switchback, so another
+    # experiment (with or without a `randomizationType`, such as "unit")
+    # decodes as in 1.0.0, keeping any string type it was sent.
+    defp put_randomization(experiment, %{"randomizationType" => "switchback"} = map) do
       %{
         experiment
-        | randomization_type: string_or_nil(type),
+        | randomization_type: "switchback",
           switchback_clusters: switchback_clusters(map),
           switchback_cluster_values: switchback_cluster_values(map["switchbackClusterValues"]),
           switchback_start_at: integer_or_nil(map["switchbackStartAt"]),
@@ -148,6 +147,9 @@ defmodule ABSmartly.Types do
           switchback_estimand: string_or_nil(map["switchbackEstimand"])
       }
     end
+
+    defp put_randomization(experiment, %{"randomizationType" => type}) when is_binary(type),
+      do: %{experiment | randomization_type: type}
 
     defp put_randomization(experiment, _map), do: experiment
 

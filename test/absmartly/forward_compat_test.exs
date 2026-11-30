@@ -206,6 +206,40 @@ defmodule ABSmartly.ForwardCompatTest do
     |> Map.merge(extra)
   end
 
+  # Only a switchback reads the switchback fields: another experiment keeps
+  # the randomizationType it was sent and leaves them nil, as in 1.0.0.
+  test "a unit experiment keeps its randomizationType and reads no switchback field" do
+    fields = %{
+      "switchbackClusters" => %{"store_id" => "city"},
+      "switchbackClusterValues" => ["a"],
+      "switchbackStartAt" => @start_at,
+      "switchbackPeriodMs" => @period_ms,
+      "switchbackDesignType" => "balanced_block",
+      "switchbackEstimand" => "global_average_treatment_effect"
+    }
+
+    for {type, expected} <- [{"unit", "unit"}, {"future", "future"}, {nil, nil}, {7, nil}] do
+      data =
+        ABSmartly.Types.ExperimentData.from_map(
+          experiment(1, "exp_unit", nil, Map.put(fields, "randomizationType", type))
+        )
+
+      assert data.randomization_type == expected, inspect(type)
+
+      assert Map.take(data, [
+               :switchback_clusters,
+               :switchback_cluster_values,
+               :switchback_start_at,
+               :switchback_period_ms,
+               :switchback_design_type,
+               :switchback_estimand
+             ])
+             |> Map.values()
+             |> Enum.all?(&is_nil/1),
+             inspect(type)
+    end
+  end
+
   test "unknown and malformed switchback fields degrade only their own experiment, silently" do
     future = %{
       "futureSwitchback" => %{"periodMinutes" => 60, "clusters" => [1]},
