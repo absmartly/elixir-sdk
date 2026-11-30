@@ -261,7 +261,13 @@ defmodule ABSmartly.ForwardCompatTest do
       %{"switchbackStartAt" => 0.5},
       %{"switchbackPeriodMs" => [1]},
       %{"randomizationType" => 1},
-      %{"switchbackDesignType" => %{}}
+      %{"switchbackDesignType" => %{}},
+      %{"switchbackEstimand" => 1},
+      %{
+        "switchbackBurnInDurationMs" => "1",
+        "switchbackBurnOutDurationMs" => [1],
+        "switchbackCarryoverDurationMs" => 0.5
+      }
     ]
 
     experiments =
@@ -292,7 +298,7 @@ defmodule ABSmartly.ForwardCompatTest do
     # 0, no exposure), or for `randomizationType` a unit experiment; never a
     # crash or a guessed cluster. A misread design type only takes part in
     # the epoch identity, so that experiment still serves the draw.
-    for i <- 0..(length(malformed) - 1), i not in [9, 10] do
+    for i <- 0..(length(malformed) - 1), i not in [9, 10, 11, 12] do
       assert Context.treatment(ctx, "sb_bad_#{i}") == 0, inspect(Enum.at(malformed, i))
     end
 
@@ -305,10 +311,13 @@ defmodule ABSmartly.ForwardCompatTest do
              )
 
     assert Context.treatment(ctx, "sb_bad_10") == expected
+    # Analysis-only fields: a misread estimand or duration still serves.
+    assert Context.treatment(ctx, "sb_bad_11") == expected
+    assert Context.treatment(ctx, "sb_bad_12") == expected
     assert Context.data(ctx).experiments |> Enum.at(12) |> Map.get(:switchback_design_type) == nil
 
     assert pending_exposures(ctx) |> Enum.map(& &1.name) ==
-             ["sb_future", "exp_unit", "sb_bad_9", "sb_bad_10"]
+             ["sb_future", "exp_unit", "sb_bad_9", "sb_bad_10", "sb_bad_11", "sb_bad_12"]
 
     assert log.() == []
   end

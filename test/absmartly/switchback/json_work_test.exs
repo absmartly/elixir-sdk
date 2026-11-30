@@ -43,6 +43,7 @@ defmodule ABSmartly.Switchback.JsonWorkTest do
     try do
       send(worker, {:decode, body})
       assert_receive {:decoded, {:ok, _}}
+      await_traces(worker)
     after
       :erlang.trace_pattern({Json, :normalize, 1}, false, [:local])
     end
@@ -82,6 +83,7 @@ defmodule ABSmartly.Switchback.JsonWorkTest do
     try do
       send(worker, {:decode, body})
       assert_receive {:decoded, {:ok, _}}
+      await_traces(worker)
     after
       for mfa <- mfas, do: :erlang.trace_pattern(mfa, false, [:local])
     end
@@ -113,6 +115,7 @@ defmodule ABSmartly.Switchback.JsonWorkTest do
     try do
       send(worker, {:decode, body})
       assert_receive {:decoded, {:ok, _}}
+      await_traces(worker)
     after
       :erlang.trace_pattern({Json, :clusters_present?, 1}, false, [:local])
     end
@@ -129,6 +132,16 @@ defmodule ABSmartly.Switchback.JsonWorkTest do
         collect_ordered_walk_calls(count + 1)
     after
       0 -> count
+    end
+  end
+
+  # Trace messages are not ordered with the worker's reply, so wait until
+  # every trace message the worker generated has been delivered.
+  defp await_traces(worker) do
+    ref = :erlang.trace_delivered(worker)
+
+    receive do
+      {:trace_delivered, ^worker, ^ref} -> :ok
     end
   end
 end
