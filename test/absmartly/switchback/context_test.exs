@@ -574,6 +574,7 @@ defmodule ABSmartly.Switchback.ContextTest do
     # split [0.1, 0.9]: arm 0 (held out) for @uid.
     covered = sb(2, @hour, %{"holdoutIds" => [11]})
     {ctx, events} = create(clock, data(covered, [holdout([0.1, 0.9])]))
+    assert :sys.get_state(ctx).experiment_holdouts == %{}
 
     for i <- 0..2 do
       set(clock, @anchor + i * @hour)
@@ -676,8 +677,14 @@ defmodule ABSmartly.Switchback.ContextTest do
             @seed_lo
           )
 
+        # device_id sorts before store_id, so the first unit of the map is
+        # not the serving one.
         {ctx, events} =
-          create(clock, data(experiment), %{@unit_type => uid, "user_id" => "fixed-user"})
+          create(clock, data(experiment), %{
+            @unit_type => uid,
+            "user_id" => "fixed-user",
+            "device_id" => "fixed-device"
+          })
 
         assert Context.treatment(ctx, "exp_sb") == expected, uid
         assert publish_exposures(ctx, events) == [rule_exposure("exp_sb", expected, @anchor)]
@@ -968,6 +975,40 @@ defmodule ABSmartly.Switchback.ContextTest do
     assert publish_exposures(ctx, events) == [
              exposure(1, "exp_sb", 1, @anchor + 5, false, true, %{"overridden" => true})
            ]
+  end
+
+  # A new override within a period replaces the one the slot was served
+  # with, and is exposed again.
+  test "changing an override within a period serves and exposes the new one", %{clock: clock} do
+    {ctx, events} = create(clock, data(sb(3, @hour)))
+    set(clock, @anchor + 5)
+    :ok = Context.set_override(ctx, "exp_sb", 1)
+    assert Context.treatment(ctx, "exp_sb") == 1
+    :ok = Context.set_override(ctx, "exp_sb", 2)
+    assert Context.treatment(ctx, "exp_sb") == 2
+    assert Context.variable_value(ctx, "sb.arm", -1) == 2
+
+    assert Enum.map(publish_exposures(ctx, events), &{&1["variant"], &1["overridden"]}) == [
+             {1, true},
+             {2, true}
+           ]
+  end
+
+  # A unit experiment that becomes a switchback and then the identical unit
+  # experiment again is assigned afresh, and exposed again, like any other
+  # changed experiment.
+  test "unit to switchback to an identical unit experiment re-resolves", %{clock: clock} do
+    unit = as_unit(sb(2, @hour))
+    {ctx, events} = create(clock, data(unit))
+    set(clock, @anchor + 5)
+    variant = Context.treatment(ctx, "exp_sb")
+    refresh(ctx, [sb(2, @hour)])
+    assert Context.treatment(ctx, "exp_sb") == e2(0)
+    refresh(ctx, [unit])
+    assert Context.treatment(ctx, "exp_sb") == variant
+
+    assert Enum.map(publish_exposures(ctx, events), & &1["variant"]) ==
+             [variant, e2(0), variant]
   end
 
   # A plain map of two or more entries has no declared order, so the
