@@ -1713,11 +1713,13 @@ defmodule ABSmartly.Switchback.ContextTest do
         assert Context.peek(ctx, "exp_ineligible") == 0
         assert Context.peek(ctx, "exp_absent") == 0
       end
+
+      await_traces(ctx)
     after
       :erlang.trace(ctx, false, [:call])
     end
 
-    refute_receive {:trace, _, :call, {ABSmartly.Matcher, :evaluate, _}}, 50
+    refute_received {:trace, _, :call, {ABSmartly.Matcher, :evaluate, _}}
     assert Context.pending(ctx) == 0
   end
 
@@ -1727,6 +1729,7 @@ defmodule ABSmartly.Switchback.ContextTest do
 
     try do
       fun.()
+      await_traces(ctx)
     after
       :erlang.trace(ctx, false, [:call])
     end
@@ -1738,7 +1741,18 @@ defmodule ABSmartly.Switchback.ContextTest do
     receive do
       {:trace, _, :call, {ABSmartly.Matcher, :evaluate_rules, _}} -> count_traces(n + 1)
     after
-      50 -> n
+      0 -> n
+    end
+  end
+
+  # A synchronous call, so the traced calls have all run, then a barrier
+  # until every trace message they generated has been delivered.
+  defp await_traces(ctx) do
+    Context.pending(ctx)
+    ref = :erlang.trace_delivered(ctx)
+
+    receive do
+      {:trace_delivered, ^ctx, ^ref} -> :ok
     end
   end
 
@@ -1786,11 +1800,12 @@ defmodule ABSmartly.Switchback.ContextTest do
 
     try do
       for _ <- 1..3, do: Context.peek(ctx, "exp_sb")
+      await_traces(ctx)
     after
       :erlang.trace(ctx, false, [:call])
     end
 
-    refute_receive {:trace, _, :call, {Context, :put_switchback_epoch, _}}, 50
+    refute_received {:trace, _, :call, {Context, :put_switchback_epoch, _}}
   end
 
   # As in the Java SDK, a refresh that changes trafficSplit or fullOnVariant

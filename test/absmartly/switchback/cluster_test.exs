@@ -1378,6 +1378,8 @@ defmodule ABSmartly.Switchback.ClusterTest do
           [twin_exposure | exposures] =
             for {:exposure, e} <- Agent.get(events, &Enum.reverse/1), do: e
 
+          assert length(exposures) == @periods
+
           for {e, p} <- Enum.with_index(exposures) do
             assert e.unit == @device
             assert e.eligible == twin_exposure.eligible

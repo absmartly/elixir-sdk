@@ -54,7 +54,8 @@ defmodule ABSmartly.ForwardCompatTest do
 
   # Goes through the same decoding as a fetched payload.
   defp start_context(payload, units \\ %{"session_id" => @session}) do
-    {:ok, data} = payload |> Jason.encode!() |> Jason.decode!() |> Context.safe_context_data()
+    {:ok, decoded} = payload |> Jason.encode!() |> ABSmartly.Switchback.Json.decode()
+    {:ok, data} = Context.safe_context_data(decoded)
 
     sdk_config = %Types.SDKConfig{
       endpoint: "https://test.absmartly.io/v1",
