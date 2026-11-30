@@ -314,7 +314,21 @@ defmodule ABSmartly.ForwardCompatTest do
     # Analysis-only fields: a misread estimand or duration still serves.
     assert Context.treatment(ctx, "sb_bad_11") == expected
     assert Context.treatment(ctx, "sb_bad_12") == expected
-    assert Context.data(ctx).experiments |> Enum.at(12) |> Map.get(:switchback_design_type) == nil
+    experiments = Context.data(ctx).experiments
+    assert experiments |> Enum.at(12) |> Map.get(:switchback_design_type) == nil
+    assert experiments |> Enum.at(13) |> Map.get(:switchback_estimand) == nil
+
+    assert experiments
+           |> Enum.at(14)
+           |> Map.take([
+             :switchback_burn_in_duration_ms,
+             :switchback_burn_out_duration_ms,
+             :switchback_carryover_duration_ms
+           ]) == %{
+             switchback_burn_in_duration_ms: nil,
+             switchback_burn_out_duration_ms: nil,
+             switchback_carryover_duration_ms: nil
+           }
 
     assert pending_exposures(ctx) |> Enum.map(& &1.name) ==
              ["sb_future", "exp_unit", "sb_bad_9", "sb_bad_10", "sb_bad_11", "sb_bad_12"]

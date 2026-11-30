@@ -140,8 +140,6 @@ defmodule ABSmartly.Switchback.JsonWorkTest do
   defp await_traces(worker) do
     ref = :erlang.trace_delivered(worker)
 
-    receive do
-      {:trace_delivered, ^worker, ^ref} -> :ok
-    end
+    assert_receive {:trace_delivered, ^worker, ^ref}, 5000
   end
 end
