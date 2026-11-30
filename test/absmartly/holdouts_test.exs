@@ -145,10 +145,15 @@ defmodule ABSmartly.HoldoutsTest do
     }
 
     {:ok, ctx} =
-      Context.start_link(sdk_config, Types.ContextData.from_map(data), context_config)
+      Context.start_link(sdk_config, typed_data(data), context_config)
 
     {ctx, endpoint}
   end
+
+  defp start_typed(%Types.ContextData{} = data), do: start(data)
+
+  defp typed_data(%Types.ContextData{} = data), do: data
+  defp typed_data(data), do: Types.ContextData.from_map(data)
 
   defp exposure(id, name, variant, opts \\ []) do
     %{
@@ -444,7 +449,6 @@ defmodule ABSmartly.HoldoutsTest do
         ])
       )
 
-    # Arm 1 of three holds a non-full-on experiment out; arm 1 of two does not.
     assert Context.treatment(ctx, "exp_three_typed_full") == 0
     assert Context.treatment(ctx, "exp_three_untyped") == 0
     assert Context.treatment(ctx, "exp_two_typed_three") == @normal_variant
@@ -547,7 +551,6 @@ defmodule ABSmartly.HoldoutsTest do
         ])
       )
 
-    # The first candidate's control variant lacks the key: the default wins.
     assert Context.peek_variable_value(ctx, "key", "default") == "default"
   end
 
@@ -607,6 +610,23 @@ defmodule ABSmartly.HoldoutsTest do
   # Not in ContextHoldoutTest: integral floats are the integers, as in the
   # JavaScript SDK (`11.0` and `11` are the same id, `13.0` the same seed);
   # 11.5 is no id.
+  test "integral float seeds preserve both halves when assigning the arm" do
+    for seeds <- [{13, 111}, {13.0, 111.0}] do
+      {ctx, ep} =
+        start(
+          data(
+            [holdout(11, "holdout_seed", seeds)],
+            covered(1, "exp_seed", [11], split: [0.0, 1.0])
+          ),
+          uid: "float-seed-23"
+        )
+
+      assert Context.peek(ctx, "exp_seed") == 0
+      assert Context.treatment(ctx, "exp_seed") == 0
+      assert published(ctx, ep) == [holdout_exposure(11, "holdout_seed", 0)]
+    end
+  end
+
   test "integral float holdout ids, seeds and iterations match integers" do
     {seed_hi, seed_lo} = @holdout_a
 
@@ -626,8 +646,6 @@ defmodule ABSmartly.HoldoutsTest do
     assert Context.treatment(ctx, "exp_float_ids") == 0
     assert Context.treatment(ctx, "exp_fractional_id") == @normal_variant
 
-    # The float iteration is the same epoch: a refresh to the integer one does
-    # not re-expose.
     refresh(
       ctx,
       data([holdout(11, "holdout_a", @holdout_a)], [
@@ -784,7 +802,6 @@ defmodule ABSmartly.HoldoutsTest do
     assert Context.treatment(ctx, "exp_holdout_custom_cache") == 0
     assert Context.pending(ctx) == 1
 
-    # A new custom assignment does not re-expose a suppressed experiment.
     :ok = Context.set_custom_assignment(ctx, "exp_holdout_custom_cache", 1)
     assert Context.treatment(ctx, "exp_holdout_custom_cache") == 0
     assert Context.pending(ctx) == 1
@@ -1240,6 +1257,1253 @@ defmodule ABSmartly.HoldoutsTest do
            ]
   end
 
+  test "repeated iteration bumps keep holdout exposure state bounded" do
+    {ctx, ep} = start(data([holdout(11, "holdout_r", @holdout_b)], covered(1, "exp_r", [11])))
+
+    cycle = fn iteration ->
+      refresh(
+        ctx,
+        data(
+          [holdout(11, "holdout_r", @holdout_b, iteration: iteration)],
+          covered(1, "exp_r", [11])
+        )
+      )
+
+      assert Context.treatment(ctx, "exp_r") == @normal_variant
+      assert Context.treatment(ctx, "exp_r") == @normal_variant
+      assert published(ctx, ep) |> Enum.count(&(&1["name"] == "holdout_r")) == iteration
+    end
+
+    Enum.each(1..20, cycle)
+    size = :erts_debug.size(:sys.get_state(ctx))
+    Enum.each(21..200, cycle)
+
+    assert :erts_debug.size(:sys.get_state(ctx)) == size
+  end
+
+  # Not in ContextHoldoutTest: after set_data/2 installs a new iteration on a
+  # ready context, the arms of both iterations expose once each, like the
+  # JavaScript SDK's per-arm `exposed` flag.
+  test "arms of two iterations reachable after set_data each expose once" do
+    {ctx, ep} =
+      start(data([holdout(11, "holdout_s", @holdout_a)], [covered(1, "exp_a", [11])]))
+
+    assert Context.treatment(ctx, "exp_a") == 0
+
+    :ok =
+      Context.set_data(
+        ctx,
+        data([holdout(11, "holdout_s", @holdout_b, iteration: 2)], [
+          covered(1, "exp_a", [11]),
+          covered(2, "exp_b", [11])
+        ])
+      )
+
+    :ok = Context.set_override(ctx, "exp_b", 1)
+    assert Context.treatment(ctx, "exp_b") == 1
+    :ok = Context.set_override(ctx, "exp_a", nil)
+    assert Context.treatment(ctx, "exp_a") == @normal_variant
+    :ok = Context.set_override(ctx, "exp_b", 0)
+    assert Context.treatment(ctx, "exp_b") == 0
+
+    arms =
+      for %{"name" => "holdout_s", "variant" => variant} <- published(ctx, ep), do: variant
+
+    assert arms == [0, 1]
+  end
+
+  # Not in ContextHoldoutTest: an arm only the arm cache still holds (its
+  # experiment's assignment was dropped by a refresh) keeps its exposure, so
+  # re-reading in the same holdout iteration does not expose the holdout again.
+  test "a cached arm whose assignment a refresh dropped does not re-expose" do
+    {ctx, ep} = start(data([holdout(11, "holdout_c", @holdout_b)], covered(1, "exp_c", [11])))
+
+    assert Context.treatment(ctx, "exp_c") == @normal_variant
+
+    refresh(
+      ctx,
+      data(
+        [holdout(11, "holdout_c", @holdout_b)],
+        covered(1, "exp_c", [11]) |> Map.put("iteration", 2)
+      )
+    )
+
+    assert Context.treatment(ctx, "exp_c") == @normal_variant
+
+    assert published(ctx, ep) |> Enum.map(&{&1["name"], &1["variant"]}) == [
+             {"exp_c", @normal_variant},
+             {"holdout_c", 1},
+             {"exp_c", @normal_variant}
+           ]
+  end
+
+  # Not in ContextHoldoutTest: an arm only a pinned assignment still holds
+  # (the arm cache moved to a newer iteration) keeps its exposure across a
+  # later data install.
+  test "a pinned arm the cache no longer holds stays exposed across installs" do
+    holdouts = fn iteration -> [holdout(11, "holdout_p", @holdout_a, iteration: iteration)] end
+    {ctx, ep} = start(data(holdouts.(1), [covered(1, "exp_a", [11])]))
+
+    assert Context.treatment(ctx, "exp_a") == 0
+    two = data(holdouts.(2), [covered(1, "exp_a", [11]), covered(2, "exp_b", [11])])
+    :ok = Context.set_data(ctx, two)
+    assert Context.treatment(ctx, "exp_b") == 0
+    :ok = Context.set_data(ctx, two)
+    :ok = Context.set_override(ctx, "exp_a", nil)
+    assert Context.treatment(ctx, "exp_a") == 0
+
+    arms = for %{"name" => "holdout_p", "variant" => variant} <- published(ctx, ep), do: variant
+    assert arms == [0, 0]
+  end
+
+  test "repeated set_data iteration bumps keep holdout exposure state bounded" do
+    exp = covered(1, "exp_r", [11])
+    {ctx, ep} = start(data([holdout(11, "holdout_r", @holdout_b)], exp))
+
+    cycle = fn iteration ->
+      :ok =
+        Context.set_data(
+          ctx,
+          data([holdout(11, "holdout_r", @holdout_b, iteration: iteration)], exp)
+        )
+
+      :ok = Context.set_override(ctx, "exp_r", 1)
+      assert Context.treatment(ctx, "exp_r") == 1
+      assert published(ctx, ep) |> Enum.count(&(&1["name"] == "holdout_r")) == iteration
+    end
+
+    Enum.each(1..20, cycle)
+    size = :erts_debug.size(:sys.get_state(ctx))
+    Enum.each(21..200, cycle)
+
+    assert :erts_debug.size(:sys.get_state(ctx)) == size
+  end
+
+  # Not in ContextHoldoutTest: as the JavaScript SDK's `holdoutSetMatches`, a
+  # covering-holdout change is judged at read time against the holdouts pinned
+  # in the assignment, so a change reverted before the next read changes
+  # nothing.
+  test "a holdout added and removed again between reads does not re-expose" do
+    plain = experiment(1, "exp_flip")
+    {ctx, ep} = start(data([], plain))
+
+    assert Context.treatment(ctx, "exp_flip") == @normal_variant
+    refresh(ctx, data([holdout(11, "holdout_flip", @holdout_a)], covered(1, "exp_flip", [11])))
+    refresh(ctx, data([], plain))
+    assert Context.treatment(ctx, "exp_flip") == @normal_variant
+
+    assert published(ctx, ep) == [exposure(1, "exp_flip", @normal_variant)]
+  end
+
+  test "an overridden experiment's holdout added and removed between reads does not re-expose" do
+    plain = experiment(1, "exp_flip_override")
+    {ctx, ep} = start(data([], plain), overrides: %{"exp_flip_override" => 1})
+
+    assert Context.treatment(ctx, "exp_flip_override") == 1
+
+    refresh(
+      ctx,
+      data([holdout(11, "holdout_flip", @holdout_a)], covered(1, "exp_flip_override", [11]))
+    )
+
+    refresh(ctx, data([], plain))
+    assert Context.treatment(ctx, "exp_flip_override") == 1
+
+    assert published(ctx, ep) == [
+             exposure(1, "exp_flip_override", 1, assigned: false, overridden: true)
+           ]
+  end
+
+  test "coverage added by set_data on a ready context applies at the next read" do
+    {ctx, ep} = start(data([], experiment(1, "exp_set_data_cover")))
+
+    assert Context.treatment(ctx, "exp_set_data_cover") == @normal_variant
+
+    :ok =
+      Context.set_data(
+        ctx,
+        data([holdout(11, "holdout_late", @holdout_a)], covered(1, "exp_set_data_cover", [11]))
+      )
+
+    assert Context.treatment(ctx, "exp_set_data_cover") == 0
+
+    assert published(ctx, ep) == [
+             exposure(1, "exp_set_data_cover", @normal_variant),
+             holdout_exposure(11, "holdout_late", 0)
+           ]
+  end
+
+  # Not in ContextHoldoutTest: an override read while its experiment is not
+  # in the data has no covering holdouts, so coverage arriving with the
+  # experiment exposes the override again with its holdouts.
+  test "an override read before its experiment arrives covered exposes with its holdouts" do
+    {ctx, ep} = start(data([], []), overrides: %{"exp_late" => 1})
+
+    assert Context.treatment(ctx, "exp_late") == 1
+
+    refresh(ctx, data([holdout(11, "holdout_late", @holdout_a)], covered(1, "exp_late", [11])))
+    assert Context.treatment(ctx, "exp_late") == 1
+    assert Context.treatment(ctx, "exp_late") == 1
+
+    assert published(ctx, ep) == [
+             exposure(0, "exp_late", 1, assigned: false, overridden: true, unit: nil),
+             exposure(1, "exp_late", 1, assigned: false, overridden: true),
+             holdout_exposure(11, "holdout_late", 0)
+           ]
+  end
+
+  test "an override read before its experiment arrives uncovered is not exposed again" do
+    {ctx, ep} = start(data([], []), overrides: %{"exp_late" => 1})
+
+    assert Context.treatment(ctx, "exp_late") == 1
+    refresh(ctx, data([], experiment(1, "exp_late")))
+    assert Context.treatment(ctx, "exp_late") == 1
+
+    assert published(ctx, ep) == [
+             exposure(0, "exp_late", 1, assigned: false, overridden: true, unit: nil)
+           ]
+  end
+
+  test "a new iteration of a covering holdout other than the first re-resolves" do
+    holdouts = fn iteration ->
+      [
+        holdout(11, "holdout_first", @holdout_a),
+        holdout(12, "holdout_second", @holdout_a, iteration: iteration)
+      ]
+    end
+
+    {ctx, ep} = start(data(holdouts.(1), covered(1, "exp_two", [11, 12])))
+
+    assert Context.treatment(ctx, "exp_two") == 0
+    refresh(ctx, data(holdouts.(2), covered(1, "exp_two", [11, 12])))
+    assert Context.treatment(ctx, "exp_two") == 0
+
+    assert published(ctx, ep) == [
+             holdout_exposure(11, "holdout_first", 0),
+             holdout_exposure(12, "holdout_second", 0),
+             holdout_exposure(12, "holdout_second", 0)
+           ]
+  end
+
+  # Not in ContextHoldoutTest: an arm only a pinned assignment holds (the
+  # cache moved on to another iteration and back) is not exposed again.
+  test "an arm pinned across an iteration round trip exposes once" do
+    holdouts = fn iteration -> [holdout(11, "holdout_rt", @holdout_a, iteration: iteration)] end
+
+    experiments = [
+      covered(1, "exp_a", [11]),
+      covered(2, "exp_b", [11]),
+      covered(3, "exp_c", [11])
+    ]
+
+    {ctx, ep} = start(data(holdouts.(1), experiments))
+
+    assert Context.treatment(ctx, "exp_b") == 0
+    assert Context.peek(ctx, "exp_a") == 0
+    refresh(ctx, data(holdouts.(2), experiments))
+    assert Context.treatment(ctx, "exp_c") == 0
+    refresh(ctx, data(holdouts.(1), experiments))
+    assert Context.peek(ctx, "exp_c") == 0
+    assert Context.treatment(ctx, "exp_a") == 0
+
+    arms = for %{"name" => "holdout_rt", "variant" => variant} <- published(ctx, ep), do: variant
+    assert arms == [0, 0]
+  end
+
+  # Not in ContextHoldoutTest: a read of an absent name publishes a
+  # placeholder exposure. When ready set_data/2 later installs the experiment
+  # covered, its first real read is a new decision and exposes with its
+  # holdouts, as after refresh/2 and in the JavaScript SDK.
+  test "an experiment arriving covered through set_data after an absent read exposes" do
+    {ctx, ep} = start(data([], []))
+
+    assert Context.treatment(ctx, "exp_arrives") == 0
+
+    :ok =
+      Context.set_data(
+        ctx,
+        data([holdout(11, "holdout_arrives", @holdout_b)], covered(1, "exp_arrives", [11]))
+      )
+
+    assert Context.treatment(ctx, "exp_arrives") == @normal_variant
+
+    assert published(ctx, ep) == [
+             exposure(0, "exp_arrives", 0, assigned: false, unit: nil),
+             exposure(1, "exp_arrives", @normal_variant),
+             holdout_exposure(11, "holdout_arrives", 1)
+           ]
+  end
+
+  test "an experiment arriving uncovered through set_data after an absent read keeps its exposure" do
+    {ctx, ep} = start(data([], []))
+
+    assert Context.treatment(ctx, "exp_arrives") == 0
+    :ok = Context.set_data(ctx, data([], experiment(1, "exp_arrives")))
+    assert Context.treatment(ctx, "exp_arrives") == @normal_variant
+
+    assert published(ctx, ep) == [exposure(0, "exp_arrives", 0, assigned: false, unit: nil)]
+  end
+
+  # Not in ContextHoldoutTest: an overridden read pins its holdout arms like
+  # any assignment, so while its override and covering holdouts are unchanged
+  # a sibling moving the arm cache to another iteration and back does not
+  # expose the pinned arm again.
+  test "an overridden peek keeps its pinned arm across an iteration round trip" do
+    holdouts = fn iteration -> [holdout(11, "holdout_ov", @holdout_a, iteration: iteration)] end
+    experiments = [covered(1, "exp_a", [11]), covered(2, "exp_b", [11])]
+    {ctx, ep} = start(data(holdouts.(1), experiments), overrides: %{"exp_a" => 1})
+
+    assert Context.treatment(ctx, "exp_b") == 0
+    assert Context.peek(ctx, "exp_a") == 1
+    refresh(ctx, data(holdouts.(2), experiments))
+    assert Context.treatment(ctx, "exp_b") == 0
+    refresh(ctx, data(holdouts.(1), experiments))
+    assert Context.treatment(ctx, "exp_a") == 1
+
+    arms = for %{"name" => "holdout_ov", "variant" => variant} <- published(ctx, ep), do: variant
+    assert arms == [0, 0]
+  end
+
+  test "a changed override variant does not reuse its pinned arm" do
+    holdouts = fn iteration -> [holdout(11, "holdout_ov", @holdout_a, iteration: iteration)] end
+    experiments = [covered(1, "exp_a", [11]), covered(2, "exp_b", [11])]
+    {ctx, ep} = start(data(holdouts.(1), experiments), overrides: %{"exp_a" => 1})
+
+    assert Context.peek(ctx, "exp_a") == 1
+    refresh(ctx, data(holdouts.(2), experiments))
+    assert Context.treatment(ctx, "exp_b") == 0
+    refresh(ctx, data(holdouts.(1), experiments))
+    assert Context.treatment(ctx, "exp_b") == 0
+    :ok = Context.set_override(ctx, "exp_a", 0)
+    assert Context.treatment(ctx, "exp_a") == 0
+
+    arms = for %{"name" => "holdout_ov", "variant" => variant} <- published(ctx, ep), do: variant
+    assert arms == [0, 0]
+  end
+
+  # Not in ContextHoldoutTest: a placeholder exposure of a name read while
+  # absent never stands in for the holdout exposures of the covered
+  # experiment it later resolves to, even with a decision cached before.
+  test "a restored covered experiment exposes its holdouts after a placeholder read" do
+    payload = data([holdout(11, "holdout_restore", @holdout_b)], covered(1, "exp_restore", [11]))
+    {ctx, ep} = start(payload)
+
+    assert Context.peek(ctx, "exp_restore") == @normal_variant
+    :ok = Context.set_data(ctx, data([], []))
+    assert Context.treatment(ctx, "exp_restore") == 0
+    :ok = Context.set_data(ctx, payload)
+    assert Context.treatment(ctx, "exp_restore") == @normal_variant
+    assert Context.treatment(ctx, "exp_restore") == @normal_variant
+
+    assert published(ctx, ep) == [
+             exposure(0, "exp_restore", 0, assigned: false, unit: nil),
+             exposure(1, "exp_restore", @normal_variant),
+             holdout_exposure(11, "holdout_restore", 1)
+           ]
+  end
+
+  test "an exposed covered experiment read while absent is not exposed again when restored" do
+    payload = data([holdout(11, "holdout_restore", @holdout_b)], covered(1, "exp_restore", [11]))
+    {ctx, ep} = start(payload)
+
+    assert Context.treatment(ctx, "exp_restore") == @normal_variant
+    :ok = Context.set_data(ctx, data([], []))
+    assert Context.treatment(ctx, "exp_restore") == 0
+    :ok = Context.set_data(ctx, payload)
+    assert Context.treatment(ctx, "exp_restore") == @normal_variant
+
+    assert published(ctx, ep) == [
+             exposure(1, "exp_restore", @normal_variant),
+             holdout_exposure(11, "holdout_restore", 1)
+           ]
+  end
+
+  test "a restored overridden experiment exposes its holdouts after a placeholder read" do
+    payload = data([holdout(11, "holdout_restore", @holdout_b)], covered(1, "exp_restore", [11]))
+    {ctx, ep} = start(payload, overrides: %{"exp_restore" => 1})
+
+    assert Context.peek(ctx, "exp_restore") == 1
+    :ok = Context.set_data(ctx, data([], []))
+    assert Context.treatment(ctx, "exp_restore") == 1
+    :ok = Context.set_data(ctx, payload)
+    assert Context.treatment(ctx, "exp_restore") == 1
+    assert Context.treatment(ctx, "exp_restore") == 1
+
+    assert published(ctx, ep) == [
+             exposure(0, "exp_restore", 1, assigned: false, overridden: true, unit: nil),
+             exposure(1, "exp_restore", 1, assigned: false, overridden: true),
+             holdout_exposure(11, "holdout_restore", 1)
+           ]
+  end
+
+  # Not in ContextHoldoutTest: a normal decision supersedes the arms an
+  # override pinned, so restoring the override later uses the current arm.
+  test "an override restored after a normal treatment does not revive its old arm" do
+    holdouts = fn iteration, seeds ->
+      [holdout(11, "holdout_sup", seeds, iteration: iteration)]
+    end
+
+    experiments = [covered(1, "exp_a", [11]), covered(2, "exp_b", [11])]
+    {ctx, ep} = start(data(holdouts.(1, @holdout_a), experiments), overrides: %{"exp_a" => 1})
+
+    assert Context.peek(ctx, "exp_a") == 1
+    :ok = Context.set_override(ctx, "exp_a", nil)
+    refresh(ctx, data(holdouts.(2, @holdout_b), experiments))
+    assert Context.treatment(ctx, "exp_a") == @normal_variant
+    refresh(ctx, data(holdouts.(1, @holdout_a), experiments))
+    assert Context.treatment(ctx, "exp_b") == 0
+    :ok = Context.set_override(ctx, "exp_a", 1)
+    assert Context.treatment(ctx, "exp_a") == 1
+
+    arms = for %{"name" => "holdout_sup", "variant" => variant} <- published(ctx, ep), do: variant
+    assert arms == [1, 0]
+  end
+
+  # Not in ContextHoldoutTest: probabilities outside [0, 1] (such as
+  # `[-1e308, -1e308]`, whose sum overflows) make a holdout invalid, so it is
+  # ignored and the covered experiment still assigns.
+  test "a holdout with probabilities outside 0..1 is ignored" do
+    for split <- [[-1.0e308, -1.0e308], [1.0e308, 1.0e308], [-0.5, 1.5]] do
+      {ctx, ep} =
+        start(
+          data(
+            [holdout(11, "holdout_bad", @holdout_a, split: split)],
+            covered(1, "exp_bad", [11])
+          )
+        )
+
+      assert Context.treatment(ctx, "exp_bad") == @normal_variant
+      assert published(ctx, ep) == [exposure(1, "exp_bad", @normal_variant)]
+    end
+
+    decoded = fn split ->
+      hd(
+        Types.ContextData.from_map(data([holdout(11, "h", @holdout_a, split: split)], [])).holdouts
+      ).split
+    end
+
+    assert decoded.([50, 50]) == [50, 50]
+    assert decoded.(["0.5", 0.5]) == []
+  end
+
+  # Not in ContextHoldoutTest: a placeholder from a read while absent is not
+  # an exposure of the covered decision, so a peek made without the unit is
+  # still re-resolved when the unit arrives before the first covered read.
+  test "set_unit re-resolves a covered peek whose only exposure is a placeholder" do
+    {ctx, ep} = start(data([], []), units: %{})
+
+    assert Context.treatment(ctx, "exp_late") == 0
+
+    :ok =
+      Context.set_data(
+        ctx,
+        data(
+          [holdout(11, "holdout_late", {0, 0}, unit_type: "user_id", split: [1.0, 0.0])],
+          covered(1, "exp_late", [11], unit_type: "user_id", full_on: 1)
+        )
+      )
+
+    assert Context.peek(ctx, "exp_late") == 1
+    :ok = Context.set_unit(ctx, "user_id", @uid)
+    assert Context.treatment(ctx, "exp_late") == 0
+
+    assert published(ctx, ep) == [
+             exposure(0, "exp_late", 0, assigned: false, unit: nil),
+             holdout_exposure(11, "holdout_late", 0, "user_id")
+           ]
+  end
+
+  # Not in ContextHoldoutTest: typed context data (start_link/3 and
+  # refresh/2) skips from_map/1, so the probability check applies at install.
+  test "a typed holdout with probabilities outside 0..1 is ignored" do
+    bad = %Types.HoldoutData{
+      id: 11,
+      name: "holdout_bad",
+      iteration: 1,
+      seed_hi: 13,
+      seed_lo: 111,
+      split: [-1.0e308, -1.0e308]
+    }
+
+    typed = fn ->
+      %{Types.ContextData.from_map(data([], covered(1, "exp_bad", [11]))) | holdouts: [bad]}
+    end
+
+    {ctx, ep} = start(data([], experiment(1, "exp_bad")))
+    :ok = Context.refresh(ctx, typed.())
+    assert Context.treatment(ctx, "exp_bad") == @normal_variant
+    assert published(ctx, ep) == [exposure(1, "exp_bad", @normal_variant)]
+
+    {ctx, ep} = start_typed(typed.())
+    assert Context.treatment(ctx, "exp_bad") == @normal_variant
+    assert published(ctx, ep) == [exposure(1, "exp_bad", @normal_variant)]
+  end
+
+  # Not in ContextHoldoutTest: like the JavaScript SDK's per-assignment
+  # `exposed` flag and `unitType`, a covered assignment made without its unit
+  # is re-resolved by set_unit even while its experiment is absent, as long
+  # as it was never really exposed.
+  test "a unit set while the covered experiment is absent re-resolves it on restore" do
+    payload =
+      data(
+        [holdout(11, "holdout_late", {0, 0}, unit_type: "user_id", split: [1.0, 0.0])],
+        covered(1, "exp_late", [11], unit_type: "user_id", full_on: 1)
+      )
+
+    {ctx, ep} = start(payload, units: %{})
+
+    assert Context.peek(ctx, "exp_late") == 1
+    :ok = Context.set_data(ctx, data([], []))
+    assert Context.treatment(ctx, "exp_late") == 0
+    :ok = Context.set_unit(ctx, "user_id", @uid)
+    :ok = Context.set_data(ctx, payload)
+    assert Context.treatment(ctx, "exp_late") == 0
+
+    assert published(ctx, ep) == [
+             exposure(0, "exp_late", 0, assigned: false, unit: nil),
+             holdout_exposure(11, "holdout_late", 0, "user_id")
+           ]
+  end
+
+  # Not in ContextHoldoutTest: a custom write clears the name's exposure
+  # marker (main re-exposes the experiment), but the covered decision itself
+  # was exposed, so a later unit does not re-resolve it.
+  test "a custom write does not unpin an exposed covered decision made without the unit" do
+    {ctx, ep} =
+      start(
+        data(
+          [holdout(11, "holdout_late", {0, 0}, unit_type: "user_id", split: [1.0, 0.0])],
+          covered(1, "exp_late", [11], unit_type: "user_id", full_on: 1)
+        ),
+        units: %{}
+      )
+
+    assert Context.treatment(ctx, "exp_late") == 1
+    :ok = Context.set_custom_assignment(ctx, "exp_late", 1)
+    :ok = Context.set_unit(ctx, "user_id", @uid)
+    assert Context.treatment(ctx, "exp_late") == 1
+
+    assert published(ctx, ep) == [
+             exposure(1, "exp_late", 1, unit: "user_id", full_on: true),
+             exposure(1, "exp_late", 1, unit: "user_id", full_on: true)
+           ]
+  end
+
+  test "a unit of another type set while the covered experiment is absent keeps its decision" do
+    payload =
+      data(
+        [holdout(11, "holdout_late", {0, 0}, unit_type: "user_id", split: [1.0, 0.0])],
+        covered(1, "exp_late", [11], unit_type: "user_id", full_on: 1)
+      )
+
+    {ctx, ep} = start(payload, units: %{})
+
+    assert Context.peek(ctx, "exp_late") == 1
+    :ok = Context.set_data(ctx, data([], []))
+    :ok = Context.set_unit(ctx, @unit_type, @uid)
+    :ok = Context.set_data(ctx, payload)
+    assert Context.treatment(ctx, "exp_late") == 1
+
+    assert published(ctx, ep) == [exposure(1, "exp_late", 1, unit: "user_id", full_on: true)]
+  end
+
+  # Not in ContextHoldoutTest: an override's exposure is not an exposure of
+  # the normal decision cached before it (the JavaScript SDK rebuilds that
+  # assignment), so once the override is cleared a late unit still resolves it.
+  test "an override exposure does not pin the normal decision made without the unit" do
+    {ctx, ep} =
+      start(
+        data(
+          [holdout(11, "holdout_late", {0, 0}, unit_type: "user_id", split: [1.0, 0.0])],
+          covered(1, "exp_late", [11], unit_type: "user_id", full_on: 1)
+        ),
+        units: %{}
+      )
+
+    assert Context.peek(ctx, "exp_late") == 1
+    :ok = Context.set_override(ctx, "exp_late", 1)
+    assert Context.treatment(ctx, "exp_late") == 1
+    :ok = Context.set_override(ctx, "exp_late", nil)
+    :ok = Context.set_unit(ctx, "user_id", @uid)
+    assert Context.treatment(ctx, "exp_late") == 0
+
+    assert published(ctx, ep) == [
+             exposure(1, "exp_late", 1, unit: "user_id", assigned: false, overridden: true),
+             holdout_exposure(11, "holdout_late", 0, "user_id")
+           ]
+  end
+
+  # Not in ContextHoldoutTest: typed holdouts skip from_map/1, so seeds the
+  # assigner cannot use make the holdout invalid at install, like a bad split.
+  test "a typed holdout with unusable seeds is ignored" do
+    for {seed_hi, seed_lo} <- [{nil, 0}, {0, nil}, {"1", 2}, {1.5, 2}] do
+      bad = %Types.HoldoutData{
+        id: 11,
+        name: "holdout_bad",
+        iteration: 1,
+        seed_hi: seed_hi,
+        seed_lo: seed_lo,
+        split: [1.0, 0.0]
+      }
+
+      typed = %{
+        Types.ContextData.from_map(data([], covered(1, "exp_bad", [11])))
+        | holdouts: [bad]
+      }
+
+      {ctx, ep} = start_typed(typed)
+      assert Context.peek(ctx, "exp_bad") == @normal_variant
+      assert Context.treatment(ctx, "exp_bad") == @normal_variant
+      assert published(ctx, ep) == [exposure(1, "exp_bad", @normal_variant)]
+    end
+  end
+
+  # Not in ContextHoldoutTest: a custom variant other than the cached one
+  # makes the JavaScript SDK rebuild the assignment unexposed, so a later
+  # unit re-resolves it and the custom variant and holdout apply.
+  test "a differing custom write lets a late unit re-resolve an exposed covered decision" do
+    setters = [
+      &Context.set_custom_assignment(&1, "exp_late", 1),
+      &Context.set_custom_assignments(&1, %{"exp_late" => 1})
+    ]
+
+    for set_custom <- setters do
+      {ctx, ep} =
+        start(
+          data(
+            [holdout(11, "holdout_late", {0, 0}, unit_type: "user_id", split: [0.0, 1.0])],
+            covered(1, "exp_late", [11], unit_type: "user_id")
+          ),
+          units: %{}
+        )
+
+      assert Context.treatment(ctx, "exp_late") == 0
+      :ok = set_custom.(ctx)
+      :ok = Context.set_unit(ctx, "user_id", @uid)
+      assert Context.peek(ctx, "exp_late") == 1
+      assert Context.treatment(ctx, "exp_late") == 1
+
+      assert published(ctx, ep) == [
+               exposure(1, "exp_late", 0, unit: "user_id", assigned: false),
+               exposure(1, "exp_late", 1, unit: "user_id", custom: true),
+               holdout_exposure(11, "holdout_late", 1, "user_id")
+             ]
+    end
+  end
+
+  # Not in ContextHoldoutTest: a rule wins over a custom assignment, so a
+  # differing custom write leaves a rule-won exposed decision pinned, as in
+  # the JavaScript SDK, and a late unit does not re-resolve it.
+  test "a differing custom write keeps a rule-won exposed covered decision pinned" do
+    {ctx, ep} =
+      start(
+        data(
+          [holdout(11, "holdout_late", {0, 0}, unit_type: "user_id", split: [0.0, 1.0])],
+          covered(1, "exp_late", [11], unit_type: "user_id", rules: @us_rule)
+        ),
+        units: %{}
+      )
+
+    :ok = Context.set_attribute(ctx, "country", "US")
+    assert Context.treatment(ctx, "exp_late") == 1
+    :ok = Context.set_custom_assignment(ctx, "exp_late", 0)
+    :ok = Context.set_unit(ctx, "user_id", @uid)
+    assert Context.treatment(ctx, "exp_late") == 1
+
+    assert published(ctx, ep) == [
+             exposure(1, "exp_late", 1, unit: "user_id", assigned: false, rule_override: true)
+           ]
+  end
+
+  # Not in ContextHoldoutTest: the JavaScript SDK rebuilds an overridden
+  # assignment only when it is read, so an override set and cleared without
+  # a read leaves the exposed decision pinned.
+  test "an override set and cleared without a read keeps an exposed covered decision pinned" do
+    {ctx, ep} =
+      start(
+        data(
+          [holdout(11, "holdout_late", {0, 0}, unit_type: "user_id", split: [1.0, 0.0])],
+          covered(1, "exp_late", [11], unit_type: "user_id", full_on: 1)
+        ),
+        units: %{}
+      )
+
+    assert Context.treatment(ctx, "exp_late") == 1
+    :ok = Context.set_overrides(ctx, %{"exp_late" => 0})
+    :ok = Context.set_override(ctx, "exp_late", nil)
+    :ok = Context.set_unit(ctx, "user_id", @uid)
+    assert Context.treatment(ctx, "exp_late") == 1
+
+    assert Enum.map(published(ctx, ep), &{&1["name"], &1["variant"]}) == [
+             {"exp_late", 1},
+             {"exp_late", 1}
+           ]
+  end
+
+  # Not in ContextHoldoutTest: an override read replaces the cached decision
+  # (as the JavaScript SDK's overridden assignment does), so once cleared a
+  # late unit re-resolves it even though it was exposed before the override.
+  test "an override read lets a late unit re-resolve an exposed covered decision" do
+    {ctx, ep} =
+      start(
+        data(
+          [holdout(11, "holdout_late", {0, 0}, unit_type: "user_id", split: [1.0, 0.0])],
+          covered(1, "exp_late", [11], unit_type: "user_id", full_on: 1)
+        ),
+        units: %{}
+      )
+
+    assert Context.treatment(ctx, "exp_late") == 1
+    :ok = Context.set_override(ctx, "exp_late", 1)
+    assert Context.treatment(ctx, "exp_late") == 1
+    :ok = Context.set_override(ctx, "exp_late", nil)
+    :ok = Context.set_unit(ctx, "user_id", @uid)
+    assert Context.treatment(ctx, "exp_late") == 0
+
+    assert published(ctx, ep) == [
+             exposure(1, "exp_late", 1, unit: "user_id", full_on: true),
+             exposure(1, "exp_late", 1, unit: "user_id", assigned: false, overridden: true),
+             holdout_exposure(11, "holdout_late", 0, "user_id")
+           ]
+  end
+
+  # Not in ContextHoldoutTest: javascript-sdk compares the custom with the
+  # cached variant only when the assignment is read, so a custom flipped
+  # away and back before the unit arrives leaves the exposed decision pinned.
+  test "a custom flipped away and back keeps an exposed covered decision pinned" do
+    flips = [
+      fn ctx ->
+        :ok = Context.set_custom_assignment(ctx, "exp_late", 0)
+        :ok = Context.set_custom_assignment(ctx, "exp_late", 1)
+      end,
+      fn ctx ->
+        :ok = Context.set_custom_assignments(ctx, %{"exp_late" => 0})
+        :ok = Context.set_custom_assignments(ctx, %{"exp_late" => 1})
+      end
+    ]
+
+    for flip <- flips do
+      {ctx, ep} =
+        start(
+          data(
+            [holdout(11, "holdout_late", {0, 0}, unit_type: "user_id", split: [1.0, 0.0])],
+            covered(1, "exp_late", [11], unit_type: "user_id", full_on: 1)
+          ),
+          units: %{}
+        )
+
+      assert Context.treatment(ctx, "exp_late") == 1
+      flip.(ctx)
+      :ok = Context.set_unit(ctx, "user_id", @uid)
+      assert Context.treatment(ctx, "exp_late") == 1
+
+      assert Enum.map(published(ctx, ep), & &1["name"]) |> Enum.uniq() == ["exp_late"]
+    end
+  end
+
+  test "set_custom_assignments lets a late unit re-resolve every differing covered decision" do
+    {ctx, ep} =
+      start(
+        data(
+          [holdout(11, "holdout_late", {0, 0}, unit_type: "user_id", split: [0.0, 1.0])],
+          [
+            covered(1, "exp_late_a", [11], unit_type: "user_id"),
+            covered(2, "exp_late_b", [11], unit_type: "user_id")
+          ]
+        ),
+        units: %{}
+      )
+
+    assert Context.treatment(ctx, "exp_late_a") == 0
+    assert Context.treatment(ctx, "exp_late_b") == 0
+    :ok = Context.set_custom_assignments(ctx, %{"exp_late_a" => 1, "exp_late_b" => 1})
+    :ok = Context.set_unit(ctx, "user_id", @uid)
+    assert Context.treatment(ctx, "exp_late_a") == 1
+    assert Context.treatment(ctx, "exp_late_b") == 1
+
+    custom = for %{"custom" => true, "name" => name} <- published(ctx, ep), do: name
+    assert Enum.sort(custom) == ["exp_late_a", "exp_late_b"]
+  end
+
+  # Not in ContextHoldoutTest: an override read rebuilds even a rule-won
+  # decision unexposed, so once cleared a late unit resolves its holdout.
+  test "an override read lets a late unit re-resolve a rule-won covered decision" do
+    {ctx, ep} =
+      start(
+        data(
+          [holdout(11, "holdout_late", {0, 0}, unit_type: "user_id", split: [0.0, 1.0])],
+          covered(1, "exp_late", [11], unit_type: "user_id", rules: @us_rule)
+        ),
+        units: %{}
+      )
+
+    :ok = Context.set_attribute(ctx, "country", "US")
+    assert Context.treatment(ctx, "exp_late") == 1
+    :ok = Context.set_override(ctx, "exp_late", 0)
+    assert Context.treatment(ctx, "exp_late") == 0
+    :ok = Context.set_override(ctx, "exp_late", nil)
+    :ok = Context.set_unit(ctx, "user_id", @uid)
+    assert Context.treatment(ctx, "exp_late") == 1
+
+    assert Enum.map(published(ctx, ep), &{&1["name"], &1["variant"]}) == [
+             {"exp_late", 1},
+             {"exp_late", 0},
+             {"exp_late", 1},
+             {"holdout_late", 1}
+           ]
+  end
+
+  # Not in ContextHoldoutTest: a custom read before the unit is rebuilt by
+  # javascript-sdk, and once the unit arrives the custom decision is exposed
+  # with its holdout.
+  test "a custom read before a late unit exposes the re-resolved decision" do
+    {ctx, ep} =
+      start(
+        data(
+          [holdout(11, "holdout_late", {0, 0}, unit_type: "user_id", split: [0.0, 1.0])],
+          covered(1, "exp_late", [11], unit_type: "user_id")
+        ),
+        units: %{}
+      )
+
+    assert Context.treatment(ctx, "exp_late") == 0
+    :ok = Context.set_custom_assignment(ctx, "exp_late", 1)
+    assert Context.treatment(ctx, "exp_late") == 0
+    :ok = Context.set_unit(ctx, "user_id", @uid)
+    assert Context.treatment(ctx, "exp_late") == 1
+
+    assert published(ctx, ep) == [
+             exposure(1, "exp_late", 0, unit: "user_id", assigned: false),
+             exposure(1, "exp_late", 0, unit: "user_id", assigned: false),
+             exposure(1, "exp_late", 1, unit: "user_id", custom: true),
+             holdout_exposure(11, "holdout_late", 1, "user_id")
+           ]
+  end
+
+  # Not in ContextHoldoutTest: a read while the custom differs rebuilds the
+  # assignment unexposed in javascript-sdk, so flipping the custom back
+  # afterwards does not pin it again.
+  test "a custom peeked then flipped back lets a late unit re-resolve the decision" do
+    {ctx, ep} =
+      start(
+        data(
+          [holdout(11, "holdout_late", {0, 0}, unit_type: "user_id", split: [1.0, 0.0])],
+          covered(1, "exp_late", [11], unit_type: "user_id", full_on: 1)
+        ),
+        units: %{}
+      )
+
+    assert Context.treatment(ctx, "exp_late") == 1
+    :ok = Context.set_custom_assignment(ctx, "exp_late", 0)
+    assert Context.peek(ctx, "exp_late") == 1
+    :ok = Context.set_custom_assignment(ctx, "exp_late", 1)
+    :ok = Context.set_unit(ctx, "user_id", @uid)
+    assert Context.treatment(ctx, "exp_late") == 0
+
+    assert published(ctx, ep) == [
+             exposure(1, "exp_late", 1, unit: "user_id", full_on: true),
+             holdout_exposure(11, "holdout_late", 0, "user_id")
+           ]
+  end
+
+  # Not in ContextHoldoutTest: an exposed override replaces the cached
+  # decision in javascript-sdk, so set_unit dropping the peeked decision
+  # underneath it does not expose the override again.
+  test "an exposed override is not exposed again when set_unit drops the decision under it" do
+    {ctx, ep} = late_unit_context(@holdout_b, overrides: %{})
+
+    assert Context.peek(ctx, "exp_late") == 2
+    :ok = Context.set_override(ctx, "exp_late", 1)
+    assert Context.treatment(ctx, "exp_late") == 1
+    :ok = Context.set_unit(ctx, "user_id", @uid)
+    assert Context.treatment(ctx, "exp_late") == 1
+
+    assert published(ctx, ep) == [
+             exposure(1, "exp_late", 1, unit: "user_id", assigned: false, overridden: true)
+           ]
+  end
+
+  test "repeated custom reads before a late unit expose the final decision and holdout" do
+    {ctx, ep} =
+      start(data([holdout(11, "h", {0, 0}, split: [0.0, 1.0])], covered(1, "e", [11])),
+        units: %{}
+      )
+
+    assert Context.treatment(ctx, "e") == 0
+    :ok = Context.set_custom_assignment(ctx, "e", 1)
+    assert Context.treatment(ctx, "e") == 0
+    assert Context.treatment(ctx, "e") == 0
+    :ok = Context.set_unit(ctx, @unit_type, @uid)
+    assert Context.treatment(ctx, "e") == 1
+
+    assert published(ctx, ep) == [
+             exposure(1, "e", 0, assigned: false),
+             exposure(1, "e", 0, assigned: false),
+             exposure(1, "e", 0, assigned: false),
+             exposure(1, "e", 1, custom: true),
+             holdout_exposure(11, "h", 1)
+           ]
+  end
+
+  test "repeated custom reads followed by a flip back keep the exposed full-on decision pinned" do
+    {ctx, ep} =
+      start(
+        data([holdout(11, "h", {0, 0}, split: [1.0, 0.0])], covered(1, "e", [11], full_on: 1)),
+        units: %{}
+      )
+
+    assert Context.treatment(ctx, "e") == 1
+    :ok = Context.set_custom_assignment(ctx, "e", 0)
+    assert Context.treatment(ctx, "e") == 1
+    assert Context.treatment(ctx, "e") == 1
+    :ok = Context.set_custom_assignment(ctx, "e", 1)
+    :ok = Context.set_unit(ctx, @unit_type, @uid)
+    assert Context.treatment(ctx, "e") == 1
+    assert published(ctx, ep) == List.duplicate(exposure(1, "e", 1, full_on: true), 4)
+  end
+
+  test "an unrelated custom assignment does not unpin an exposed covered decision" do
+    {ctx, ep} =
+      start(
+        data([holdout(11, "h", {0, 0}, split: [1.0, 0.0])], covered(1, "e", [11], full_on: 1)),
+        units: %{}
+      )
+
+    assert Context.treatment(ctx, "e") == 1
+    :ok = Context.set_custom_assignment(ctx, "other", 0)
+    assert Context.treatment(ctx, "e") == 1
+    :ok = Context.set_unit(ctx, @unit_type, @uid)
+    assert Context.treatment(ctx, "e") == 1
+    assert published(ctx, ep) == [exposure(1, "e", 1, full_on: true)]
+  end
+
+  test "dropping an old covered decision preserves the newer placeholder exposure" do
+    payload =
+      data([holdout(11, "h", {0, 0}, split: [1.0, 0.0])], covered(1, "e", [11], full_on: 1))
+
+    {ctx, ep} = start(payload, units: %{})
+    assert Context.treatment(ctx, "e") == 1
+    :ok = Context.set_data(ctx, data([], []))
+    :ok = Context.set_custom_assignment(ctx, "e", 0)
+    assert Context.treatment(ctx, "e") == 0
+    :ok = Context.set_unit(ctx, @unit_type, @uid)
+    assert Context.treatment(ctx, "e") == 0
+    :ok = Context.set_data(ctx, payload)
+    assert Context.treatment(ctx, "e") == 0
+    placeholders = for %{"id" => 0} = e <- published(ctx, ep), do: e
+    assert placeholders == [exposure(0, "e", 0, unit: nil, assigned: false)]
+  end
+
+  test "a custom read after a late unit rebuilds the covered decision" do
+    for setter <- [
+          &Context.set_custom_assignment(&1, "e", 0),
+          &Context.set_custom_assignments(&1, %{"e" => 0})
+        ] do
+      {ctx, ep} =
+        start(data([holdout(11, "h", @holdout_a)], covered(1, "e", [11], full_on: 1)), units: %{})
+
+      assert Context.treatment(ctx, "e") == 1
+      :ok = Context.set_unit(ctx, @unit_type, @uid)
+      :ok = setter.(ctx)
+      assert Context.treatment(ctx, "e") == 0
+      assert Context.treatment(ctx, "e") == 0
+
+      assert published(ctx, ep) == [
+               exposure(1, "e", 1, full_on: true),
+               holdout_exposure(11, "h", 0)
+             ]
+    end
+  end
+
+  test "a suppressed decision peeked before removal exposes its pinned holdout while absent" do
+    for install <- [&Context.set_data/2, &Context.refresh/2] do
+      {ctx, ep} = start(data([holdout(11, "h", @holdout_a)], covered(1, "e", [11])))
+      assert Context.peek(ctx, "e") == 0
+      :ok = install.(ctx, data([], []))
+      assert Context.treatment(ctx, "e") == 0
+      assert Context.treatment(ctx, "e") == 0
+      assert published(ctx, ep) == [holdout_exposure(11, "h", 0)]
+    end
+  end
+
+  test "a removed holdout id re-added in the same iteration keeps its arm and exposure" do
+    for install <- [&Context.set_data/2, &Context.refresh/2] do
+      exp = covered(1, "e", [11])
+      {ctx, ep} = start(data([holdout(11, "h", @holdout_a)], exp))
+      assert Context.treatment(ctx, "e") == 0
+      :ok = install.(ctx, data([], exp))
+      assert Context.treatment(ctx, "e") == @normal_variant
+      :ok = install.(ctx, data([holdout(11, "h", {1, 111})], exp))
+      assert Context.treatment(ctx, "e") == 0
+
+      assert published(ctx, ep) == [
+               holdout_exposure(11, "h", 0),
+               exposure(1, "e", @normal_variant)
+             ]
+    end
+  end
+
+  test "an exposed override keeps its missing arm pinned across a late-unit peek" do
+    for install <- [&Context.set_data/2, &Context.refresh/2] do
+      e = covered(1, "e", [11], full_on: 1)
+
+      {ctx, ep} =
+        start(data([holdout(11, "h", {0, 0}, split: [1.0, 0.0])], e),
+          units: %{},
+          overrides: %{"e" => 1}
+        )
+
+      assert Context.treatment(ctx, "e") == 1
+      :ok = Context.set_unit(ctx, @unit_type, @uid)
+      assert Context.peek(ctx, "e") == 1
+
+      :ok =
+        install.(
+          ctx,
+          data([holdout(11, "h", {0, 0}, split: [0.0, 1.0])], [
+            e,
+            covered(2, "f", [11], full_on: 1)
+          ])
+        )
+
+      assert Context.treatment(ctx, "f") == 1
+
+      assert published(ctx, ep) == [
+               exposure(1, "e", 1, assigned: false, overridden: true),
+               exposure(2, "f", 1, full_on: true),
+               holdout_exposure(11, "h", 1)
+             ]
+    end
+  end
+
+  test "clearing a read override does not revive the older normal arm" do
+    for install <- [&Context.set_data/2, &Context.refresh/2] do
+      e = covered(1, "e", [11], full_on: 1)
+      {ctx, ep} = start(data([holdout(11, "h", {0, 0}, split: [1.0, 0.0])], e))
+      assert Context.treatment(ctx, "e") == 0
+      :ok = install.(ctx, data([holdout(11, "h", {0, 0}, iteration: 2, split: [1.0, 0.0])], e))
+      :ok = Context.set_override(ctx, "e", 1)
+      assert Context.treatment(ctx, "e") == 1
+      :ok = install.(ctx, data([holdout(11, "h", {0, 0}, split: [0.0, 1.0])], e))
+      :ok = Context.set_override(ctx, "e", nil)
+      assert Context.treatment(ctx, "e") == 1
+
+      assert published(ctx, ep) == [
+               holdout_exposure(11, "h", 0),
+               exposure(1, "e", 1, assigned: false, overridden: true),
+               holdout_exposure(11, "h", 0),
+               exposure(1, "e", 1, full_on: true),
+               holdout_exposure(11, "h", 1)
+             ]
+    end
+  end
+
+  test "a missing-unit covered decision exposed while absent stays pinned" do
+    for install <- [&Context.set_data/2, &Context.refresh/2] do
+      e = covered(1, "e", [11])
+      {ctx, ep} = start(data([holdout(11, "h", {0, 0}, split: [1.0, 0.0])], e), units: %{})
+      assert Context.peek(ctx, "e") == 0
+      :ok = install.(ctx, data([], []))
+      assert Context.treatment(ctx, "e") == 0
+      :ok = Context.set_unit(ctx, @unit_type, @uid)
+      :ok = install.(ctx, data([holdout(11, "h", {0, 0}, split: [1.0, 0.0])], e))
+      assert Context.peek(ctx, "e") == 0
+
+      :ok =
+        install.(
+          ctx,
+          data([holdout(11, "h", {0, 0}, split: [0.0, 1.0])], [
+            e,
+            covered(2, "f", [11], full_on: 1)
+          ])
+        )
+
+      assert Context.treatment(ctx, "f") == 1
+
+      assert published(ctx, ep) == [
+               exposure(1, "e", 0, assigned: false),
+               exposure(2, "f", 1, full_on: true),
+               holdout_exposure(11, "h", 1)
+             ]
+    end
+  end
+
+  # Not in ContextHoldoutTest: javascript-sdk rebuilds an assignment whose
+  # experiment's unit type changes, so a saved unassigned covered decision
+  # does not keep the old unit type's arms.
+  test "a saved covered decision is rebuilt when its experiment's unit type changes" do
+    for install <- [&Context.set_data/2, &Context.refresh/2] do
+      holdouts = [holdout(11, "h", @holdout_b)]
+      {ctx, ep} = start(data(holdouts, covered(1, "e", [11])), units: %{})
+
+      assert Context.peek(ctx, "e") == 0
+      :ok = Context.set_unit(ctx, "user_id", @uid_not_held_out)
+      :ok = install.(ctx, data(holdouts, covered(1, "e", [11], unit_type: "user_id")))
+      assert Context.treatment(ctx, "e") == 0
+
+      assert Enum.map(published(ctx, ep), &{&1["name"], &1["unit"]}) ==
+               [{"e", "user_id"}, {"h", "user_id"}]
+    end
+  end
+
+  # Through refresh/2 only: a ready set_data/2 never invalidates a changed
+  # experiment's cached assignment, on main too.
+  test "a saved covered decision is rebuilt when its experiment's full-on variant changes" do
+    for install <- [&Context.refresh/2] do
+      holdouts = [holdout(11, "h", {0, 0}, split: [1.0, 0.0])]
+      {ctx, ep} = start(data(holdouts, covered(1, "e", [11])), units: %{})
+
+      assert Context.treatment(ctx, "e") == 0
+      :ok = install.(ctx, data(holdouts, covered(1, "e", [11], full_on: 1)))
+      assert Context.treatment(ctx, "e") == 1
+      assert Context.treatment(ctx, "e") == 1
+
+      assert published(ctx, ep) == [
+               exposure(1, "e", 0, assigned: false),
+               exposure(1, "e", 1, full_on: true)
+             ]
+    end
+  end
+
+  test "a saved covered decision is exposed again after a new experiment iteration" do
+    for install <- [&Context.refresh/2] do
+      holdouts = [holdout(11, "h", {0, 0}, split: [0.0, 1.0])]
+      {ctx, ep} = start(data(holdouts, covered(1, "e", [11])), units: %{})
+
+      assert Context.treatment(ctx, "e") == 0
+      :ok = install.(ctx, data(holdouts, covered(1, "e", [11]) |> Map.put("iteration", 2)))
+      assert Context.treatment(ctx, "e") == 0
+
+      assert published(ctx, ep) == [
+               exposure(1, "e", 0, assigned: false),
+               exposure(1, "e", 0, assigned: false)
+             ]
+    end
+  end
+
+  test "a saved covered decision read while absent exposes under its own unit type" do
+    for install <- [&Context.set_data/2, &Context.refresh/2] do
+      {ctx, ep} =
+        start(
+          data([holdout(11, "h", @holdout_b)], covered(1, "e", [11], unit_type: "user_id")),
+          units: %{@unit_type => @uid}
+        )
+
+      assert Context.peek(ctx, "e") == 0
+      :ok = install.(ctx, data([], []))
+      assert Context.treatment(ctx, "e") == 0
+
+      assert Enum.map(published(ctx, ep), &{&1["id"], &1["unit"]}) == [{1, "user_id"}]
+    end
+  end
+
+  test "peeks of a removed saved covered decision publish nothing" do
+    for install <- [&Context.set_data/2, &Context.refresh/2] do
+      {ctx, ep} = start(data([holdout(11, "h", @holdout_b)], covered(1, "e", [11])), units: %{})
+
+      assert Context.peek(ctx, "e") == 0
+      :ok = install.(ctx, data([], []))
+      assert Context.peek(ctx, "e") == 0
+      assert Context.peek(ctx, "e") == 0
+      assert published(ctx, ep) == []
+    end
+  end
+
+  # Not in ContextHoldoutTest: the served custom variant, not the cached
+  # random one, decides staleness, so repeated identical custom writes after
+  # a refresh expose the custom decision once.
+  test "repeated identical custom writes after a refresh expose the custom decision once" do
+    holdouts = [holdout(11, "h", @holdout_b)]
+    exp = covered(1, "e", [11])
+    {ctx, ep} = start(data(holdouts, exp), uid: @uid_not_held_out)
+
+    assert Context.treatment(ctx, "e") == 0
+    refresh(ctx, data([holdout(11, "h", @holdout_b, iteration: 2)], exp))
+    :ok = Context.set_custom_assignment(ctx, "e", 1)
+    :ok = Context.set_custom_assignment(ctx, "e", 1)
+    assert Context.treatment(ctx, "e") == 1
+    assert Context.treatment(ctx, "e") == 1
+
+    custom = for %{"name" => "e", "custom" => true} = e <- published(ctx, ep), do: e
+    assert length(custom) == 1
+  end
+
+  # Through refresh/2 only (see above): a traffic split change re-resolves a
+  # saved unassigned covered decision, which is then exposed again.
+  test "a saved covered decision is exposed again after a traffic split change" do
+    holdouts = [holdout(11, "h", {0, 0}, split: [0.0, 1.0])]
+    {ctx, ep} = start(data(holdouts, covered(1, "e", [11])), units: %{})
+
+    assert Context.treatment(ctx, "e") == 0
+    refresh(ctx, data(holdouts, covered(1, "e", [11]) |> Map.put("trafficSplit", [1.0, 0.0])))
+    assert Context.treatment(ctx, "e") == 0
+    assert Context.treatment(ctx, "e") == 0
+
+    assert published(ctx, ep) == [
+             exposure(1, "e", 0, assigned: false),
+             exposure(1, "e", 0, assigned: false)
+           ]
+  end
+
+  # Not in ContextHoldoutTest: a custom write never applies to a held-out
+  # decision, so it neither re-exposes nor re-resolves it.
+  test "a custom write on a held-out decision publishes only the holdout once" do
+    {ctx, ep} = start(data([holdout(11, "h", {0, 0}, split: [1.0, 0.0])], covered(1, "e", [11])))
+
+    assert Context.treatment(ctx, "e") == 0
+    :ok = Context.set_custom_assignment(ctx, "e", 1)
+    assert Context.treatment(ctx, "e") == 0
+    assert Context.treatment(ctx, "e") == 0
+
+    assert published(ctx, ep) == [holdout_exposure(11, "h", 0)]
+  end
+
+  # Not in ContextHoldoutTest: a refresh removing an exposed saved covered
+  # decision keeps its exposure, like javascript-sdk's cached assignment, so
+  # reads while absent and after restore publish nothing more.
+  test "an exposed saved covered decision removed by a refresh is not exposed again" do
+    holdouts = [holdout(11, "h", {0, 0}, split: [0.0, 1.0])]
+    payload = data(holdouts, covered(1, "e", [11]))
+
+    for held_out <- [false, true] do
+      payload =
+        if held_out,
+          do: data([holdout(11, "h", {0, 0}, split: [1.0, 0.0])], covered(1, "e", [11])),
+          else: payload
+
+      {ctx, ep} = start(payload, units: if(held_out, do: %{@unit_type => @uid}, else: %{}))
+      assert Context.treatment(ctx, "e") == 0
+      refresh(ctx, data([], []))
+      assert Context.treatment(ctx, "e") == 0
+      assert Context.treatment(ctx, "e") == 0
+      refresh(ctx, payload)
+      assert Context.treatment(ctx, "e") == 0
+
+      expected =
+        if held_out,
+          do: [holdout_exposure(11, "h", 0)],
+          else: [exposure(1, "e", 0, assigned: false)]
+
+      assert published(ctx, ep) == expected
+    end
+  end
+
+  # Not in ContextHoldoutTest: an uncovered experiment beside a covered one
+  # keeps its cached assignment, so repeated reads expose it once.
+  test "an uncovered experiment beside a covered one is exposed once" do
+    {ctx, ep} =
+      start(
+        data([holdout(11, "h", @holdout_b)], [
+          covered(1, "exp_covered", [11]),
+          experiment(2, "exp_plain")
+        ])
+      )
+
+    assert Context.treatment(ctx, "exp_plain") == @normal_variant
+    assert Context.treatment(ctx, "exp_plain") == @normal_variant
+    assert published(ctx, ep) == [exposure(2, "exp_plain", @normal_variant)]
+  end
+
   # holdoutBecomingApplicableAfterRefreshStillFiresForOverriddenExperiment
   test "a holdout added by a refresh fires for an overridden experiment" do
     {ctx, ep} =
@@ -1496,8 +2760,8 @@ defmodule ABSmartly.HoldoutsTest do
     assert Context.pending(ctx) == 2
 
     assert published(ctx, ep) == [
-             exposure(1, "exp_detached_variable_winner", 1, unit: "user_id", full_on: true),
-             holdout_exposure(11, "holdout_detached_variable", 1, "user_id")
+             holdout_exposure(11, "holdout_detached_variable", 1, "user_id"),
+             exposure(1, "exp_detached_variable_winner", 1, unit: "user_id", full_on: true)
            ]
   end
 
@@ -1707,6 +2971,7 @@ defmodule ABSmartly.HoldoutsTest do
       start(
         data([holdout(11, "holdout_a", @holdout_a)], [
           covered(1, "exp_var_key_suppressed", [11])
+          |> with_config(0, ~s({"shared":"suppressed_control"}))
           |> with_config(1, ~s({"shared":"from_suppressed"})),
           experiment(2, "exp_var_key_assigned") |> with_config(1, ~s({"shared":"from_assigned"}))
         ])
@@ -1747,8 +3012,8 @@ defmodule ABSmartly.HoldoutsTest do
     assert Context.variable_value(ctx, "color", "default") == "treatment"
 
     assert published(ctx, ep) == [
-             exposure(1, "exp_holdout_rules", 1, assigned: false, rule_override: true),
-             holdout_exposure(11, "holdout_rules_suppression", 0)
+             holdout_exposure(11, "holdout_rules_suppression", 0),
+             exposure(1, "exp_holdout_rules", 1, assigned: false, rule_override: true)
            ]
   end
 
@@ -1781,6 +3046,57 @@ defmodule ABSmartly.HoldoutsTest do
     :ok = Context.set_attribute(ctx, "country", "US")
     assert Context.peek_variable_value(ctx, "color", "default") == "control"
     assert Context.peek(ctx, "exp_rule_won") == 1
+  end
+
+  # Shared variable keys (Java `getVariableAssignment`): only the winner is
+  # exposed, while a candidate checked before it fires only its holdouts.
+  test "an unassigned candidate checked before the winner exposes only its holdout" do
+    {ctx, ep} =
+      start(
+        data([holdout(11, "holdout_b", @holdout_b)], [
+          covered(1, "exp_strict_loser", [11],
+            audience: ~s({"filter":[{"value":false}]}),
+            audience_strict: true
+          )
+          |> with_variables("shared_loser"),
+          experiment(2, "exp_winner") |> with_config(1, ~s({"shared_loser":"from_winner"}))
+        ])
+      )
+
+    assert Context.variable_value(ctx, "shared_loser", "default") == "from_winner"
+
+    assert published(ctx, ep) == [
+             holdout_exposure(11, "holdout_b", 1),
+             exposure(2, "exp_winner", @normal_variant)
+           ]
+  end
+
+  test "a held-out fallback whose control lacks the key returns the default" do
+    {ctx, ep} =
+      start(
+        data([holdout(11, "holdout_a", @holdout_a)], [
+          covered(1, "exp_held_out_no_key", [11]) |> with_config(1, ~s({"fb":"treatment"})),
+          covered(2, "exp_held_out_with_key", [11]) |> with_variables("fb")
+        ])
+      )
+
+    assert Context.peek_variable_value(ctx, "fb", "default") == "default"
+    assert Context.pending(ctx) == 0
+    assert Context.variable_value(ctx, "fb", "default") == "default"
+    assert published(ctx, ep) == [holdout_exposure(11, "holdout_a", 0)]
+  end
+
+  test "a shared key's candidates are tried by experiment id, not data order" do
+    {ctx, ep} =
+      start(
+        data([], [
+          experiment(5, "exp_five") |> with_config(1, ~s({"ordered":"five"})),
+          experiment(2, "exp_two") |> with_config(1, ~s({"ordered":"two"}))
+        ])
+      )
+
+    assert Context.variable_value(ctx, "ordered", "default") == "two"
+    assert published(ctx, ep) == [exposure(2, "exp_two", @normal_variant)]
   end
 
   # --- event handler failures ------------------------------------------------

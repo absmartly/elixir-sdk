@@ -1187,9 +1187,9 @@ defmodule ABSmartly.Switchback.ContextTest do
            ]
   end
 
-  # The candidate scan queues the winner's holdouts once; exposing the
-  # winner does not walk them again.
-  test "a unit winner's holdouts are walked once on a switchback key", %{clock: clock} do
+  # A unit winner on a key a switchback also sets publishes its holdout
+  # once, before its own exposure, as on a key without switchbacks.
+  test "a unit winner's holdouts are exposed once on a switchback key", %{clock: clock} do
     wins =
       unit_variable(1, "unit_wins", [~s({"price":"u0"}), ~s({"price":"u1"})], %{
         "holdoutIds" => [11]
@@ -1198,28 +1198,11 @@ defmodule ABSmartly.Switchback.ContextTest do
     sb = variable_switchback(2, "sb_later", [~s({"price":"s0"}), ~s({"price":"s1"})], %{})
 
     set(clock, @anchor + 5)
-    {ctx, _} = create(clock, data([wins, sb], [holdout([0.0, 1.0])]))
+    {ctx, events} = create(clock, data([wins, sb], [holdout([0.0, 1.0])]))
+    Context.variable_value(ctx, "price", "dflt")
+    Context.variable_value(ctx, "price", "dflt")
 
-    :erlang.trace(ctx, true, [:call, {:tracer, self()}])
-    :erlang.trace_pattern({Context, :queue_holdout_exposures, 2}, true, [:local])
-
-    try do
-      Context.variable_value(ctx, "price", "dflt")
-    after
-      :erlang.trace(ctx, false, [:call])
-    end
-
-    Context.pending(ctx)
-    walks = count_traces_of(Context, :queue_holdout_exposures, 0)
-    assert walks == 1
-  end
-
-  defp count_traces_of(module, function, n) do
-    receive do
-      {:trace, _, :call, {^module, ^function, _}} -> count_traces_of(module, function, n + 1)
-    after
-      50 -> n
-    end
+    assert Enum.map(publish_exposures(ctx, events), & &1["name"]) == ["holdout_a", "unit_wins"]
   end
 
   # Java: when nothing wins a switchback key, a held-out experiment supplies
@@ -1249,20 +1232,21 @@ defmodule ABSmartly.Switchback.ContextTest do
            ]
   end
 
-  # Only keys a switchback sets take the Java rule. A unit-only key in a
-  # payload that also has a switchback keeps the existing resolution: an
-  # assigned experiment whose arm lacks the key passes to the next one.
+  # A key no switchback sets follows the same Java rule as in 1.0.0 next to
+  # a switchback: the first assigned experiment wins even when its arm lacks
+  # the key, and only it is exposed.
   test "a key no switchback sets keeps its resolution next to a switchback", %{clock: clock} do
     # uid u3 draws arm 0 in both unit experiments (seeds -5/-7, split 50/50).
     u_a = unit_variable(1, "u_a", [~s({"other":1}), ~s({"color":"a1"})], %{})
     u_b = unit_variable(2, "u_b", [~s({"color":"b0"}), ~s({"color":"b1"})], %{})
     sb = variable_switchback(3, "sb", [~s({"size":1}), ~s({"size":2})], %{})
 
-    set(clock, @anchor + 5)
-    {ctx, events} = create(clock, data([u_a, u_b, sb]), %{@unit_type => "u3"})
-    assert Map.keys(:sys.get_state(ctx).switchback_variable_index) == ["size"]
-    assert Context.variable_value(ctx, "color", "dflt") == "b0"
-    assert Enum.map(publish_exposures(ctx, events), & &1["name"]) == ["u_a", "u_b"]
+    for experiments <- [[u_a, u_b, sb], [u_a, u_b]] do
+      set(clock, @anchor + 5)
+      {ctx, events} = create(clock, data(experiments), %{@unit_type => "u3"})
+      assert Context.variable_value(ctx, "color", "dflt") == "dflt"
+      assert Enum.map(publish_exposures(ctx, events), & &1["name"]) == ["u_a"]
+    end
   end
 
   # The winner on a shared key is the lowest experiment id, whatever the
@@ -1294,10 +1278,9 @@ defmodule ABSmartly.Switchback.ContextTest do
     end
 
     assert Map.keys(:sys.get_state(ctx).switchback_slots) == ["sb_10"]
-    assert Map.keys(:sys.get_state(ctx).switchback_variable_index) == ["sb.arm"]
     :ok = Context.set_failed(ctx, "boom")
     assert :sys.get_state(ctx).switchback_slots == %{}
-    assert :sys.get_state(ctx).switchback_variable_index == %{}
+    assert :sys.get_state(ctx).switchbacks == %{}
     assert Context.variable_value(ctx, "sb.arm", -1) == -1
   end
 

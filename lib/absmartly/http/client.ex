@@ -8,7 +8,7 @@ defmodule ABSmartly.HTTP.Client do
 
   @default_timeout 30_000
 
-  # "<name>/<version>", e.g. "absmartly-elixir-sdk/1.0.0", so the collector can
+  # "<name>/<version>", e.g. "absmartly-elixir-sdk/1.1.0", so the collector can
   # report which SDK and version sent each request. The version is the one in
   # mix.exs, which is also the version published to Hex.
   @agent "absmartly-elixir-sdk/#{Mix.Project.config()[:version]}"

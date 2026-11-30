@@ -333,6 +333,15 @@ defmodule ABSmartly.Types do
       }
     end
 
+    # Probabilities outside [0, 1] (whose sum can even overflow) make the
+    # holdout invalid; installing the context data drops it like one with an
+    # empty split, for decoded and typed data alike.
+    @doc false
+    def valid_split?(split) when is_list(split),
+      do: Enum.all?(split, &(is_number(&1) and &1 >= 0 and &1 <= 1))
+
+    def valid_split?(_split), do: false
+
     # An integer, or an integral float (`11.0`), as the integer; the
     # JavaScript SDK makes no difference between `11.0` and `11`.
     @doc false
@@ -396,10 +405,15 @@ defmodule ABSmartly.Types do
       rule_override: false,
       rule_variant: nil,
       rule_missing_unit: false,
+      variable_unassigned: false,
+      exposed: false,
       rule_key: nil,
       audience_match_seq: 0,
       suppressed: false,
-      holdout_arms: nil
+      holdout_arms: nil,
+      holdout_key: nil,
+      holdout_unit_type: nil,
+      holdout_exposed: false
     ]
   end
 

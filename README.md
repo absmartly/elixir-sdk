@@ -13,7 +13,7 @@ Add `absmartly` to your list of dependencies in `mix.exs`:
 ```elixir
 def deps do
   [
-    {:absmartly, "~> 1.0"}
+    {:absmartly, "~> 1.1"}
   ]
 end
 ```
@@ -163,6 +163,15 @@ button_color = Context.variable_value(context, "button_color", "blue")
 timeout = Context.variable_value(context, "api_timeout", 5000)
 ```
 
+#### Shared variable keys
+
+When several running experiments define the same variable key, `Context.variable_value/3` picks one winner:
+
+- The candidates are the experiments with any variant that defines the key, tried in ascending experiment id order.
+- The winner is the first candidate the unit is in: assigned, overridden or given a variant by an assignment rule. When none qualifies, the first candidate held out by a [holdout](#holdouts) supplies its control value; otherwise your default is returned.
+- The value comes from the winner's variant. If that variant does not define the key, your default is returned: a later experiment is never tried because of the arm the unit got.
+- Only the winner is exposed. Candidates that were checked but did not win publish no exposure of their own (a holdout covering one still publishes its exposure, as in the Java SDK, and a holdout covering the winner publishes before the winner does). `Context.peek_variable_value/3` follows the same rule and publishes nothing.
+
 ### Peek at Treatment Variants
 
 Although generally not recommended, it is sometimes necessary to peek at a treatment without triggering an exposure. The ABsmartly SDK provides a `peek/2` function for that.
@@ -242,11 +251,13 @@ Exposures from a rule are published with `ruleOverride: true` (and `assigned: fa
 
 A holdout keeps a share of units out of a set of experiments, to measure their combined impact. Holdouts are configured in the Web Console and need no code: the SDK applies them to every experiment they cover.
 
-- A unit **held out** of an experiment gets variant 0 (control), so `Context.treatment/2` returns 0. The experiment publishes no exposure of its own for that unit, and never supplies a variable key that another experiment the unit is assigned to, overridden into or given by a rule supplies: `Context.variable_value/3` falls back to the held-out experiment's control value only when no such experiment has the key (and to your default when control does not set it either).
+- A unit **held out** of an experiment gets variant 0 (control), so `Context.treatment/2` returns 0. The experiment publishes no exposure of its own for that unit, and never wins a [shared variable key](#shared-variable-keys) over an experiment the unit is assigned to, overridden into or given by a rule: `Context.variable_value/3` falls back to the held-out experiment's control value only when no experiment defining the key is one of those, and to your default when control does not set the key. When several held-out experiments define the key, only the first one by experiment id is the fallback: if its control does not set the key, your default is returned without trying later ones.
 - In a three-arm holdout, the second arm holds units out of the covered experiments that are not full-on, and full-on experiments serve their full-on variant as usual.
 - An experiment covered by several holdouts is held out when any one of them holds the unit out.
 - `Context.set_override/3` and a matching [assignment rule](#assignment-rules) win over a holdout.
 - Each covering holdout publishes one exposure of its own (with the holdout's id and name) the first time `Context.treatment/2` or `Context.variable_value/3` reads a covered experiment, whether or not the unit is held out. `Context.peek/2` and `Context.peek_variable_value/3` publish nothing.
+- Set the experiment's unit before its first exposing read. A covered experiment read without its unit has no holdout arm, so no holdout exposure is published. Setting the unit later re-resolves it only if it was not exposed yet, as in the JavaScript SDK; an exposed experiment keeps the decision the user already saw.
+- A read of an experiment that is not in the context data publishes a placeholder exposure (id 0, as in the JavaScript SDK). That placeholder never counts as an exposure of the covered experiment the name later resolves to: its first real exposing read still publishes the experiment's and its holdouts' exposures, and a unit set before that read still re-resolves its holdout arms.
 - The holdout arm is computed from the covered experiment's unit, once per holdout iteration, so a refresh that edits a holdout without starting a new iteration never moves a unit to another arm.
 
 `Context.data/1` returns the holdouts in `ABSmartly.Types.ContextData`'s `holdouts` field (a list of `ABSmartly.Types.HoldoutData`), and each `ABSmartly.Types.ExperimentData` has the `holdout_ids` and `holdout_type` the collector sent.
@@ -262,7 +273,7 @@ A switchback experiment randomizes *clusters* over time: every unit in a cluster
 - Set a unit's cluster attributes before the first read of the experiment in a period. Changing a cluster attribute within a period is not supported: the cluster value read first stays for the whole period, before and after its exposure is published, and the new value applies from the next period. Assignment rules and audiences are still checked again after `set_attribute/3`, so they can change the variant within the period.
 - `Context.set_override/3`, an [assignment rule](#assignment-rules), a strict audience mismatch, the full-on variant and `Context.set_custom_assignment/3` apply as they do for other experiments. Before the schedule starts, the unit gets variant 0 and nothing is published (rules, a strict audience and full-on still apply).
 - [Holdouts](#holdouts) never apply to a switchback experiment.
-- A variable key that a switchback experiment sets is resolved as in the Java SDK: its experiments are read in ascending id order, the first one the unit is assigned to (or overridden into, or given by a rule) supplies the value, and only that experiment is exposed. If that experiment's variant does not set the key, `Context.variable_value/3` returns your default rather than another experiment's value. Keys that no switchback sets are resolved as in the JavaScript SDK: in id order, the first experiment that is assigned and sets the key supplies the value.
+- A variable key that a switchback experiment sets follows the same rule as every shared key (see [Treatment Variables](#treatment-variables)): its experiments are read in ascending id order, the first one the unit is assigned to (or overridden into, or given by a rule) for the current period supplies the value, and only that experiment is exposed.
 
 `ABSmartly.Types.ExperimentData` has the `randomization_type` and `switchback_*` fields the collector sent. The order of `switchback_clusters` matters, so it is a `Jason.OrderedObject`. `SDK.create_context/3`, `SDK.create_context_async/3` and `Context.refresh/1` keep that order. If you fetch context data yourself for `SDK.create_context_with/4` or `Context.refresh/2`, decode it with `ABSmartly.Switchback.Json.decode/1` instead of `Jason.decode/1`. A plain map with more than one entry has no order, so a switchback decoded that way is not served (variant 0, no exposure).
 
@@ -581,14 +592,30 @@ end
 
 - **Switchback experiments change assignment.** Earlier versions served a switchback experiment like a unit experiment (a sticky variant for its `unitType`), so their exposures did not follow the schedule, and a payload with a switchback that has no `unitType` failed the whole context (`Missing required experiment fields`), so every experiment served control. Units in running switchback experiments now move to the scheduled variant of their cluster, change variant at each period, and get one exposure per period; units without a cluster value get variant 0 and no exposure. Unit experiments are unchanged.
 - Only an integer attribute is a numeric cluster value: `3` is the cluster `"3"`, while `3.0`, like every float, is not a cluster value. JSON payloads keep that difference, since Jason decodes `3.0` as a float.
-- **A variable key shared by several experiments is won by the lowest experiment id.** `Context.variable_value/3`, `Context.peek_variable_value/3` and `Context.variable_keys/1` read a key's experiments in ascending id order, as the JavaScript and Java SDKs do, instead of the order of the context data. When two experiments a unit is assigned to set the same key, the one with the lower id now supplies the value and is exposed, wherever it sits in the payload. Payloads whose experiments arrive in id order see no change.
+
+### Shared variable keys pick one winner
+
+#### Fixed
+
+- Shared variable keys: when two or more running experiments define the same variable key, `Context.variable_value/3` exposed every experiment it checked for the key, including ones the unit was not in (audience mismatch, no unit for the experiment's unit type) and ones that did not end up supplying the value, recording users in experiments they never saw. When the winning experiment's variant did not define the key, the value fell through to a later experiment, so the wrong experiment could win, and candidates were tried in context-data order rather than by experiment id. Anyone with two or more running experiments sharing a variable key is affected. The rule now applied, matching the Java SDK: the candidates are the experiments with any variant that defines the key, by ascending experiment id; the winner is the first one the unit is assigned to, overridden into or given a variant by an assignment rule (else the first held-out one, for its control value; else the default); the winner's variant supplies the value, or the default when it lacks the key; and only the winner is exposed. `Context.peek_variable_value/3` exposes nothing.
+
+#### Changed
+
+- `Context.variable_keys/1` lists each key's experiments by ascending experiment id (as in the Java SDK) instead of in context-data order, and an experiment repeating an id already listed for the key is left out. Ids are compared as the Java SDK reads them: a float id by its integer part (`5.0` and `5.7` are 5) and a string of ASCII digits, ignoring surrounding whitespace, as its integer (`" 5"` is 5, `""` is 0).
+- With shared variable keys, a winner whose variant lacks the key now returns the default instead of a later experiment's value, and experiments that were checked but did not win are no longer exposed (see Fixed above).
+- On an exposing variable read, the exposures of the holdouts covering the winning experiment are queued before the winner's own exposure, as in the Java SDK.
+- A variable read no longer exposes an experiment the unit is not in, even when it is the only experiment defining the key: an experiment whose unit is missing, or that excludes the unit by a strict audience, returns the default with no exposure.
+- An experiment passed over on a variable read because its unit was missing, and not exposed, is assigned again once that unit is set (`set_unit/3`, `set_units/2`), so a later read after login gets its real variant rather than a provisional control.
 
 ### Holdouts are applied
 
 #### Added
 
-- **Holdouts** (see [Holdouts](#holdouts)), as in the JavaScript SDK: experiments covered by a holdout through `holdoutIds` are held out (variant 0, no exposure of their own) for units in the holdout's held-out arm, and each covering holdout publishes its own exposure. Two-arm and three-arm holdouts are supported; the number of arms comes from the holdout's `split`.
 - `ABSmartly.Types.ContextData` has a new `holdouts` field (default `[]`), `ABSmartly.Types.ExperimentData` has new `holdout_ids` and `holdout_type` fields (default `nil`), and there is a new `ABSmartly.Types.HoldoutData` struct. Payloads without holdouts are handled exactly as before.
+
+#### Changed
+
+- **Holdouts** (see [Holdouts](#holdouts)), as in the JavaScript SDK: experiments covered by a holdout through `holdoutIds` are held out (variant 0, no exposure of their own) for units in the holdout's held-out arm, unless an override or matching assignment rule takes precedence; each covering holdout publishes its own exposure if the experiment's unit is set before its first exposing read. Two-arm and three-arm holdouts are supported; the number of arms comes from the holdout's `split`.
 
 ### Assignment rules, semver operators and a versioned `X-Agent`
 
