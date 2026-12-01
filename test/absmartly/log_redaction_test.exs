@@ -162,14 +162,18 @@ defmodule ABSmartly.LogRedactionTest do
     assert_redacted(messages, "Regex pattern too long")
   end
 
-  # A regex timeout depends on host speed, so pin the timeout log by source:
-  # it must not interpolate the pattern or the attribute text.
-  test "the regex timeout log does not print the pattern or the text" do
-    source = File.read!(Path.expand("../../lib/absmartly/json_expr/evaluator.ex", __DIR__))
-    [timeout_log] = Regex.run(~r/Logger\.error\(\s*"Regex timeout[^"]*"\s*\)/s, source)
-    refute timeout_log =~ "\#{pattern}"
-    refute timeout_log =~ "\#{text"
-    refute timeout_log =~ "String.slice"
+  # A catastrophic pattern with no time budget always times out, so the
+  # timeout log is driven for real, with the marker in pattern and text.
+  test "a regex timeout logs neither the pattern nor the text" do
+    text = String.duplicate("a", 40) <> @marker
+    pattern = "^(a|aa)+(#{@marker})?$"
+
+    messages =
+      logged([self()], fn ->
+        assert ABSmartly.JSONExpr.Evaluator.run_match(text, pattern, 0) == nil
+      end)
+
+    assert_redacted(messages, ~r/Regex timeout \(0ms\) on a \d+-character pattern/)
   end
 
   test "events that cannot be encoded" do
@@ -226,6 +230,27 @@ defmodule ABSmartly.LogRedactionTest do
 
     report = Enum.join(messages, "\n")
     assert report =~ "experiments: 1", report
+    refute report =~ @marker
+  end
+
+  # A call that crashes the context (an attribute name that is not a string)
+  # names its call in the crash report, not its arguments, and the terminate
+  # log names the exception, not its reason: the other attribute's value
+  # must not appear.
+  test "a crashing call's arguments are not in the crash report" do
+    ctx = start([experiment(%{})])
+    Process.unlink(ctx)
+    ref = Process.monitor(ctx)
+
+    messages =
+      logged([ctx], fn ->
+        catch_exit(Context.set_attributes(ctx, [{"good", @marker}, {%{}, 1}]))
+        assert_receive {:DOWN, ^ref, :process, ^ctx, _reason}
+      end)
+
+    report = Enum.join(messages, "\n")
+    assert report =~ "Context terminating: Protocol.UndefinedError", report
+    assert report =~ "set_attributes", report
     refute report =~ @marker
   end
 end

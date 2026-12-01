@@ -947,7 +947,9 @@ defmodule ABSmartly.Context do
   # experiment configuration, units and attributes, which must not reach logs.
   @impl true
   def format_status(status) do
-    Map.update(status, :state, nil, fn
+    status
+    |> Map.update(:message, nil, &message_tag/1)
+    |> Map.update(:state, nil, fn
       %__MODULE__{} = state ->
         %{
           ready: state.ready,
@@ -964,9 +966,20 @@ defmodule ABSmartly.Context do
     end)
   end
 
+  # The last message names its call (`{:set_attribute, ...}`), not its
+  # arguments, which can be attribute values or experiment data.
+  defp message_tag({:"$gen_call", _from, request}), do: {:call, message_tag(request)}
+  defp message_tag({:"$gen_cast", request}), do: {:cast, message_tag(request)}
+
+  defp message_tag(message) when is_tuple(message) and tuple_size(message) > 0,
+    do: if(is_atom(elem(message, 0)), do: elem(message, 0), else: :tuple)
+
+  defp message_tag(message) when is_atom(message), do: message
+  defp message_tag(_message), do: :message
+
   @impl true
   def terminate(reason, state) do
-    Logger.info("Context terminating: #{inspect(reason)}")
+    Logger.info("Context terminating: #{terminate_reason(reason)}")
 
     if state.exposures != [] or state.goals != [] do
       Logger.info("Context terminating with pending data, attempting final publish")
@@ -2340,6 +2353,17 @@ defmodule ABSmartly.Context do
 
   defp parse_audience(audience, _experiment_name) when is_map(audience), do: audience
   defp parse_audience(_audience, _experiment_name), do: nil
+
+  # A normal or shutdown reason as is; a crash by its kind only, since an
+  # exception or exit reason can carry the data that caused it.
+  defp terminate_reason(reason) when reason in [:normal, :shutdown], do: inspect(reason)
+  defp terminate_reason({:shutdown, _}), do: ":shutdown"
+
+  defp terminate_reason({%{__exception__: true} = exception, _stack}),
+    do: inspect(exception.__struct__)
+
+  defp terminate_reason(reason) when is_atom(reason), do: inspect(reason)
+  defp terminate_reason(_reason), do: "abnormal exit"
 
   # A unit experiment is exposed under its unit type, now; a switchback under
   # its serving unit, at the clock reading that chose its period.

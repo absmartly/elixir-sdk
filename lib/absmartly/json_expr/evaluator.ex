@@ -189,7 +189,9 @@ defmodule ABSmartly.JSONExpr.Evaluator do
     end
   end
 
-  defp run_match(text, pattern) do
+  @doc false
+  # The match with a timeout (ms); `timeout_ms` is only overridden by tests.
+  def run_match(text, pattern, timeout_ms \\ @regex_timeout_ms) do
     if String.length(pattern) > @max_regex_length do
       Logger.warning(
         "Regex pattern too long (#{String.length(pattern)} characters), rejecting it"
@@ -201,13 +203,13 @@ defmodule ABSmartly.JSONExpr.Evaluator do
         {:ok, regex} ->
           task = Task.async(fn -> Regex.match?(regex, text) end)
 
-          case Task.yield(task, @regex_timeout_ms) || Task.shutdown(task) do
+          case Task.yield(task, timeout_ms) || Task.shutdown(task) do
             {:ok, result} ->
               result
 
             nil ->
               Logger.error(
-                "Regex timeout (#{@regex_timeout_ms}ms) on a #{String.length(pattern)}-character pattern"
+                "Regex timeout (#{timeout_ms}ms) on a #{String.length(pattern)}-character pattern"
               )
 
               nil

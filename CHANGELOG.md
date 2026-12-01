@@ -45,7 +45,7 @@ Adds switchback experiments. Every 1.0.0 public API and behavior is kept: experi
   - unparseable variant configs, audiences, JSON custom fields and `assignmentRules`, and filters of the wrong type;
   - audience and rule expressions: an unknown operator, and an invalid, over-long or timed-out `match` pattern (which printed the pattern and the attribute value);
   - a failed publish's reason, and events that could not be encoded;
-  - the context's OTP crash report and `:sys.get_status/1`, which printed its whole state. `format_status/1` now reports a summary.
+  - the context's OTP crash report and `:sys.get_status/1`, which printed its whole state and the crashing call's arguments, and the terminate log, which printed the crash reason. `format_status/1` now reports a state summary and the call's name, and the terminate log names the exception.
 
   Each diagnostic now names what failed, and where useful the experiment, field, decode position or value type, but never the value. The `:error` event and the returned error still carry the full reason. To see a handler's own failure details, handle them inside the handler: `rescue` for exceptions, `catch` for throws and exits.
 
