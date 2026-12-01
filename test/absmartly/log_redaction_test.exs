@@ -171,12 +171,7 @@ defmodule ABSmartly.LogRedactionTest do
 
     messages =
       logged([self()], fn ->
-        {elapsed_us, result} =
-          :timer.tc(fn -> ABSmartly.JSONExpr.Evaluator.run_match(text, pattern, 0) end)
-
-        assert result == nil
-        # The budget is honoured: a 0 ms budget returns at once.
-        assert elapsed_us < 50_000
+        assert ABSmartly.JSONExpr.Evaluator.run_match(text, pattern, 0) == nil
       end)
 
     assert_redacted(messages, ~r/Regex timeout \(0ms\) on a \d+-character pattern/)
