@@ -335,6 +335,8 @@ defmodule ABSmartly.JSONExpr.EvaluatorTest do
       # string haystack: a substring of the needle converted to a string
       {"abcd", "bc", true},
       {"abcd", "xyz", false},
+      {"abcd", "BC", false},
+      {"ABCD", "bc", false},
       {"abcd", "", true},
       {"", "", true},
       {"", "a", false},

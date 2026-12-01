@@ -22,8 +22,6 @@ Adds switchback experiments. Every 1.0.0 public API and behavior is kept: experi
 
 - `ABSmartly.Switchback.Json.normalize/1` converts ordered decoded context data back to plain maps while preserving each experiment’s ordered `switchbackClusters`. `decode/1` uses it internally; use `decode/1` for JSON text.
 
-- **`contains` in audiences and assignment-rule conditions is verified identical to `in`.** Both take `[haystack, needle]` in that order and give the same result for list, string, map and null haystacks (checked against the JavaScript SDK's `in` on 42 cases). 1.0.0 already behaved this way; 1.1.0 adds tests that run every `in` case through `contains`.
-
 - **`application_version` client option.** `SDK.new/1` takes `:application_version` (also `ABSmartly.Types.SDKConfig.application_version`, default `nil`), sent as `X-Application-Version` (see Fixed). New public functions carry it: `ABSmartly.HTTP.Client.application_version_header/1`, `fetch_context/7`, `publish_events/8` and `ABSmartly.DefaultContextPublisher.publish/8`. A custom publisher may implement `publish/8` to receive it; `publish/6` and `publish/7` publishers are called as before.
 
 ### Changed
@@ -44,6 +42,7 @@ Adds switchback experiments. Every 1.0.0 public API and behavior is kept: experi
 
 ### Notes
 
+- **`contains` is identical to `in` (no behaviour change).** In audiences and assignment-rule conditions, both take `[haystack, needle]` in that order and give the same result for list, string, map and null haystacks, as checked against the JavaScript SDK's `in`. 1.0.0 already behaved this way; 1.1.0 only adds tests that run every `in` case through `contains`.
 - **Caller constraint:** set a unit's cluster attributes before the first read of a switchback in a period. Changing a cluster attribute within a period is not supported: the cluster value read first is kept for the whole period and the new value applies from the next one. Assignment rules and audiences are still re-checked after `set_attribute/3`.
 - **Performance** (measured against 1.0.0 with 50 experiments that are not switchbacks, Elixir 1.18/OTP 27): treatment and variable reads, first assignments and exposures do the same work as in 1.0.0 (equal reductions within 1%, equal time within noise), and a peek never reads the clock. Decoding a context response is within 2% of `Jason.decode/1`. Installing context data walks the experiments once more to find switchbacks: per install, `ExperimentData.from_map/1` does about 2% more work, `set_data/2` about 2% and a refresh about 4–6%, whether or not the collector sends `randomizationType: "unit"`. Measurements are in the release PR (#6).
 

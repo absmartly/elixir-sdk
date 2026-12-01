@@ -337,7 +337,7 @@ The ABsmartly SDK supports custom event logging for debugging, analytics, or int
 
 | Event      | When                                         | Data                                 |
 |------------|----------------------------------------------|--------------------------------------|
-| `error`    | Context data fails to load, the `refresh/1` fetch fails, or `publish/1` / `finalize/1` fails | Error reason                         |
+| `error`    | Context data fails to load, the `refresh/1` fetch fails or its data cannot be installed, or `publish/1` / `finalize/1` fails | Error reason                         |
 | `ready`    | Context turns ready                          | ContextData used to initialize       |
 | `refresh`  | `refresh/2` succeeds                         | ContextData used to refresh          |
 | `publish`  | `publish/1` succeeds                         | Published events data                |
