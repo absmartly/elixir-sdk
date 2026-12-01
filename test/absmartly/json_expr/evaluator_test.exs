@@ -358,6 +358,14 @@ defmodule ABSmartly.JSONExpr.EvaluatorTest do
       {%{"true" => 1}, true, true},
       {%{}, "a", false},
       {%{"a" => 1}, [1], false},
+      # no trimming and no Unicode normalisation: the needle is matched as is
+      # (é below is NFC "\u00E9" against NFD "e\u0301")
+      {%{"a" => 1}, " a", false},
+      {"abcd", " bc", false},
+      {["a", "b"], " a", false},
+      {["\u00E9"], "e\u0301", false},
+      {"cafe\u0301", "\u00E9", false},
+      {%{"\u00E9" => 1}, "e\u0301", false},
       # any other haystack gives null
       {1, 1, nil},
       {12, 1, nil},
