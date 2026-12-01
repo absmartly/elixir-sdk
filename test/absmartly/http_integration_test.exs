@@ -128,6 +128,27 @@ defmodule ABSmartly.HTTPIntegrationTest do
     end
   end
 
+  # A config built by hand as in 1.0.0 (a plain map without the new key)
+  # still creates a context and sends version 0.
+  test "a hand-built config without application_version still fetches", %{server: server} do
+    config =
+      %Types.SDKConfig{
+        endpoint: "http://127.0.0.1:#{server.port}",
+        api_key: "test-api-key",
+        application: "website",
+        environment: "test",
+        retries: 0
+      }
+      |> Map.from_struct()
+      |> Map.delete(:application_version)
+
+    {:ok, ctx} = SDK.create_context(%SDK{config: config}, %{"session_id" => "u1"})
+    assert Context.treatment(ctx, "exp_test_ab") in 0..1
+    [get] = collect_requests(1, [])
+    assert header(get, "x-application-version") == "0"
+    GenServer.stop(ctx)
+  end
+
   test "real HTTP client hits local server with the wire contract", %{server: server} do
     endpoint = "http://127.0.0.1:#{server.port}"
 

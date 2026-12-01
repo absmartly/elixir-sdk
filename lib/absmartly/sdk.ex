@@ -28,6 +28,10 @@ defmodule ABSmartly.SDK do
   ## Optional Parameters
     * `:timeout` - Connection timeout in milliseconds (default: 3000)
     * `:retries` - Number of retry attempts for failed requests (default: 5)
+    * `:application_version` - Your application's version, sent as the
+      `X-Application-Version` header when it is a whole number of 1 to 18
+      digits (an integer, or a string of ASCII digits); anything else, and the
+      default `nil`, is sent as `0`
   """
   def new(opts) when is_list(opts) do
     with :ok <- validate_required_params(opts) do
@@ -98,7 +102,7 @@ defmodule ABSmartly.SDK do
            config.environment,
            config.retries,
            config.timeout,
-           config.application_version
+           Map.get(config, :application_version)
          ) do
       {:ok, data} ->
         case convert_context_data(data) do

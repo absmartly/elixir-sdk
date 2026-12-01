@@ -400,6 +400,40 @@ defmodule ABSmartly.FailureSemanticsTest do
       refute Context.is_failed?(ctx)
     end
 
+    test "a refresh that fetches malformed data emits an :error event and keeps the data" do
+      {:ok, calls} = Agent.start_link(fn -> 0 end)
+
+      fetcher = fn ->
+        case Agent.get_and_update(calls, &{&1, &1 + 1}) do
+          0 -> {:ok, @context_data}
+          _ -> {:ok, %{"experiments" => %{"not" => "a list"}}}
+        end
+      end
+
+      {:ok, ctx} =
+        Context.start_link_async(sdk_config("unused"), context_config(), data_fetcher: fetcher)
+
+      assert :ok = Context.wait_until_ready(ctx, 1_000)
+      assert_received {:context_event, :ready, _}
+      experiments = Context.data(ctx).experiments
+
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          assert {:error, "Invalid context data" <> _ = reason} = Context.refresh(ctx)
+          send(self(), {:reason, reason})
+        end)
+
+      assert_received {:reason, reason}
+      assert log =~ "Failed to refresh context"
+      assert_received {:context_event, :error, ^reason}
+      refute_received {:context_event, :error, _}
+      assert Context.data(ctx).experiments == experiments
+
+      # Data passed to refresh/2 only returns the error, as before.
+      assert {:error, _} = Context.refresh(ctx, %{"experiments" => %{"x" => 1}})
+      refute_received {:context_event, :error, _}
+    end
+
     test "malformed refresh data returns an error and keeps the context alive" do
       {:ok, ctx} =
         Context.start_link_async(sdk_config("unused"), context_config(),
@@ -712,6 +746,30 @@ defmodule ABSmartly.FailureSemanticsTest do
 
       assert Context.shutdown_timeout(%{cfg | publisher: ABSmartly.DefaultContextPublisher}) >=
                2_000
+    end
+
+    # A publisher with publish/7 or publish/8 gets the SDK timeout, so its
+    # deadline is the HTTP-derived one; a publish/6-only publisher keeps the
+    # historical 5 s floor.
+    test "publish/7 and publish/8 publishers use the derived deadline, publish/6 the 5 s floor" do
+      defmodule Publisher6 do
+        def publish(_e, _k, _a, _env, _events, _r), do: :ok
+      end
+
+      defmodule Publisher7 do
+        def publish(_e, _k, _a, _env, _events, _r, _t), do: :ok
+      end
+
+      defmodule Publisher8 do
+        def publish(_e, _k, _a, _env, _events, _r, _t, _v), do: :ok
+      end
+
+      cfg = %{sdk_config("unused") | timeout: 50, retries: 0}
+      budget = &Context.shutdown_timeout(%{cfg | publisher: &1})
+
+      assert budget.(Publisher7) == budget.(Publisher8)
+      assert budget.(Publisher6) == 5_000 + 2_000
+      assert budget.(Publisher8) < budget.(Publisher6)
     end
 
     @tag timeout: 20_000

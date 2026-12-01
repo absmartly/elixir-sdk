@@ -824,16 +824,22 @@ defmodule ABSmartly.Context do
         {:reply, :ok, state}
 
       :ok ->
-        case run_fetch(state) do
-          {:ok, new_data} ->
-            handle_call({:refresh, new_data}, nil, state)
+        # As the JavaScript and Java SDKs do, a refresh that fails, to fetch
+        # or to install what it fetched, is logged as an error event; the
+        # context keeps its current data.
+        reply =
+          case run_fetch(state) do
+            {:ok, new_data} -> handle_call({:refresh, new_data}, nil, state)
+            {:error, reason} -> {:reply, {:error, reason}, state}
+          end
 
-          {:error, reason} ->
-            # As the JavaScript and Java SDKs do, a failed refresh is logged
-            # as an error event; the context keeps its current data.
+        case reply do
+          {:reply, {:error, reason}, state} ->
             Logger.error("Failed to refresh context: #{inspect(reason)}")
-            emit_event(state, :error, reason)
-            {:reply, {:error, reason}, state}
+            {:reply, {:error, reason}, emit_error(state, reason)}
+
+          ok ->
+            ok
         end
 
       error ->
@@ -2544,6 +2550,11 @@ defmodule ABSmartly.Context do
       GenServer.reply(waiter, {:error, reason})
     end
 
+    state
+  end
+
+  defp emit_error(state, reason) do
+    emit_event(state, :error, reason)
     state
   end
 
