@@ -78,8 +78,9 @@ defmodule ABSmartly.LogRedactionTest do
 
   test "malformed and non-object variant configs" do
     for {config, expected} <- [
-          {~s({"#{@marker}": ), "Failed to parse variant config JSON"},
-          {~s(["#{@marker}"]), "not an object"}
+          {~s({"#{@marker}": ), ~s(Failed to parse variant config JSON of experiment "exp")},
+          {~s(["#{@marker}"]),
+           ~s(Variant config of experiment "exp" is valid JSON but not an object)}
         ] do
       variants = [%{"name" => "A", "config" => config}, %{"name" => "B", "config" => config}]
 
@@ -101,14 +102,14 @@ defmodule ABSmartly.LogRedactionTest do
     messages =
       logged([self()], fn -> start([experiment(%{"audience" => ~s({"#{@marker}": )})]) end)
 
-    assert_redacted(messages, "Failed to parse audience JSON")
+    assert_redacted(messages, ~s(Failed to parse audience JSON of experiment "exp"))
   end
 
   test "a malformed JSON custom field" do
     field = %{"name" => "f", "type" => "json", "value" => ~s({"#{@marker}": )}
     ctx = start([experiment(%{"customFieldValues" => [field]})])
     messages = logged([ctx], fn -> Context.custom_field_value(ctx, "exp", "f") end)
-    assert_redacted(messages, "Failed to parse custom field JSON")
+    assert_redacted(messages, ~s(Failed to parse custom field "f" of experiment "exp" as JSON))
   end
 
   test "malformed assignmentRules, as a string and as a non-string" do
@@ -139,5 +140,91 @@ defmodule ABSmartly.LogRedactionTest do
       logged([ctx], fn -> assert {:error, _} = Context.publish(ctx) end)
 
     assert_redacted(messages, "Failed to publish events")
+  end
+
+  test "an unknown operator, and invalid, over-long and slow regex patterns" do
+    filter = fn expr -> %{"filter" => [expr]} end
+    attrs = [%{"name" => "text", "value" => String.duplicate("a", 30) <> @marker}]
+
+    messages =
+      logged([self()], fn -> Matcher.evaluate(filter.(%{@marker => [1, 2]}), attrs) end)
+
+    assert_redacted(messages, "Unknown operator in expression")
+
+    regex = fn pattern -> filter.(%{"match" => [%{"var" => "text"}, %{"value" => pattern}]}) end
+
+    messages = logged([self()], fn -> Matcher.evaluate(regex.("(#{@marker}"), attrs) end)
+    assert_redacted(messages, "Invalid regex pattern (missing ) at position")
+
+    long = @marker <> String.duplicate("x", 1_000)
+    messages = logged([self()], fn -> Matcher.evaluate(regex.(long), attrs) end)
+    assert_redacted(messages, "Regex pattern too long")
+  end
+
+  # A regex timeout depends on host speed, so pin the timeout log by source:
+  # it must not interpolate the pattern or the attribute text.
+  test "the regex timeout log does not print the pattern or the text" do
+    source = File.read!(Path.expand("../../lib/absmartly/json_expr/evaluator.ex", __DIR__))
+    [timeout_log] = Regex.run(~r/Logger\.error\(\s*"Regex timeout[^"]*"\s*\)/s, source)
+    refute timeout_log =~ "\#{pattern}"
+    refute timeout_log =~ "\#{text"
+    refute timeout_log =~ "String.slice"
+  end
+
+  test "events that cannot be encoded" do
+    messages =
+      logged([self()], fn ->
+        assert {:error, "Failed to encode events" <> _} =
+                 ABSmartly.HTTP.Client.publish_events(
+                   "http://127.0.0.1:1",
+                   "k",
+                   "website",
+                   "production",
+                   %{"goals" => [%{"properties" => %{"p" => <<0xFF>> <> @marker}}]},
+                   0
+                 )
+      end)
+
+    assert_redacted(messages, "Failed to encode events as JSON")
+    # The encoder quotes the offending value as bytes: they must not appear.
+    bytes = @marker |> :binary.bin_to_list() |> Enum.take(6) |> Enum.join(", ")
+    refute Enum.any?(messages, &String.contains?(&1, bytes)), inspect(messages)
+  end
+
+  test "a failed publish on terminate" do
+    ctx = start([experiment(%{})], FailingPublisher)
+    :ok = Context.track(ctx, "goal", %{})
+    Process.unlink(ctx)
+
+    messages = logged([ctx], fn -> GenServer.stop(ctx, :shutdown) end)
+    assert_redacted(messages, "Failed to publish on terminate")
+  end
+
+  # A crash report and :sys.get_status/1 summarize the state instead of
+  # printing configuration, units or attributes.
+  test "the context's status and crash report omit its state" do
+    variants = [
+      %{"name" => "A", "config" => nil},
+      %{"name" => "B", "config" => ~s({"k":"#{@marker}"})}
+    ]
+
+    ctx = start([experiment(%{"variants" => variants})])
+    :ok = Context.set_attribute(ctx, "attr", @marker)
+
+    {:status, _, _, items} = :sys.get_status(ctx)
+    refute inspect(items, limit: :infinity, printable_limit: :infinity) =~ @marker
+
+    Process.unlink(ctx)
+    ref = Process.monitor(ctx)
+
+    messages =
+      logged([ctx], fn ->
+        :sys.terminate(ctx, {:crash, :test})
+        assert_receive {:DOWN, ^ref, :process, ^ctx, {:crash, :test}}
+      end)
+
+    report = Enum.join(messages, "\n")
+    assert report =~ "experiments: 1", report
+    refute report =~ @marker
   end
 end

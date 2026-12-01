@@ -943,6 +943,27 @@ defmodule ABSmartly.Context do
     end
   end
 
+  # Crash reports and :sys.get_status/1 show only a summary: the state holds
+  # experiment configuration, units and attributes, which must not reach logs.
+  @impl true
+  def format_status(status) do
+    Map.update(status, :state, nil, fn
+      %__MODULE__{} = state ->
+        %{
+          ready: state.ready,
+          failed: state.failed,
+          finalized: state.finalized,
+          finalizing: state.finalizing,
+          experiments: length(state.data.experiments),
+          pending_exposures: state.exposure_count,
+          pending_goals: state.goal_count
+        }
+
+      other ->
+        other
+    end)
+  end
+
   @impl true
   def terminate(reason, state) do
     Logger.info("Context terminating: #{inspect(reason)}")
@@ -1275,32 +1296,37 @@ defmodule ABSmartly.Context do
   defp variant_config(experiment, assignment) do
     case Enum.at(experiment.variants, assignment.variant) do
       nil -> nil
-      variant_data -> parse_variant_config(variant_data["config"])
+      variant_data -> parse_variant_config(variant_data["config"], experiment.name)
     end
   end
 
-  defp parse_variant_config(nil), do: nil
-  defp parse_variant_config(config) when is_map(config), do: config
+  # Diagnostics name the experiment (an identifier), never the config value.
+  defp parse_variant_config(nil, _experiment_name), do: nil
+  defp parse_variant_config(config, _experiment_name) when is_map(config), do: config
 
-  defp parse_variant_config(config) when is_binary(config) do
+  defp parse_variant_config(config, experiment_name) when is_binary(config) do
     case Jason.decode(config) do
       {:ok, decoded} when is_map(decoded) ->
         decoded
 
       {:ok, _decoded} ->
-        Logger.warning("Variant config is valid JSON but not an object; ignoring it")
+        Logger.warning(
+          "Variant config of experiment #{inspect(experiment_name)} is valid JSON but not an object; ignoring it"
+        )
+
         nil
 
       {:error, error} ->
         Logger.error(
-          "Failed to parse variant config JSON at byte #{ABSmartly.Utils.decode_position(error)}"
+          "Failed to parse variant config JSON of experiment #{inspect(experiment_name)} " <>
+            "at byte #{ABSmartly.Utils.decode_position(error)}"
         )
 
         nil
     end
   end
 
-  defp parse_variant_config(_), do: nil
+  defp parse_variant_config(_config, _experiment_name), do: nil
 
   defp find_custom_field(state, experiment_name, field_name) do
     experiment = Map.get(state.experiment_index, experiment_name)
@@ -1311,7 +1337,7 @@ defmodule ABSmartly.Context do
 
   defp do_custom_field_value(state, experiment_name, field_name) do
     if field = find_custom_field(state, experiment_name, field_name) do
-      parse_custom_field(field["value"], field["type"])
+      parse_custom_field(field["value"], field["type"], {experiment_name, field_name})
     end
   end
 
@@ -1332,28 +1358,29 @@ defmodule ABSmartly.Context do
     if field = find_custom_field(state, experiment_name, field_name), do: field["type"]
   end
 
-  defp parse_custom_field(value, "string"), do: value
-  defp parse_custom_field(value, "text"), do: value
-  defp parse_custom_field(value, "number"), do: Utils.to_number(value)
-  defp parse_custom_field(value, "boolean"), do: value == "true" or value == true
+  defp parse_custom_field(value, "string", _where), do: value
+  defp parse_custom_field(value, "text", _where), do: value
+  defp parse_custom_field(value, "number", _where), do: Utils.to_number(value)
+  defp parse_custom_field(value, "boolean", _where), do: value == "true" or value == true
 
-  defp parse_custom_field(value, "json") when not is_binary(value), do: nil
+  defp parse_custom_field(value, "json", _where) when not is_binary(value), do: nil
 
-  defp parse_custom_field(value, "json") do
+  defp parse_custom_field(value, "json", {experiment_name, field_name}) do
     case Jason.decode(value) do
       {:ok, decoded} ->
         decoded
 
       {:error, error} ->
         Logger.error(
-          "Failed to parse custom field JSON at byte #{ABSmartly.Utils.decode_position(error)}"
+          "Failed to parse custom field #{inspect(field_name)} of experiment #{inspect(experiment_name)} " <>
+            "as JSON at byte #{ABSmartly.Utils.decode_position(error)}"
         )
 
         nil
     end
   end
 
-  defp parse_custom_field(value, _type), do: value
+  defp parse_custom_field(value, _type, _where), do: value
 
   defp do_track(state, goal_name, properties) do
     goal = %Types.Goal{
@@ -2293,25 +2320,26 @@ defmodule ABSmartly.Context do
   end
 
   # Only called with a set audience (build_indexes/1 skips nil and "").
-  defp parse_audience("null"), do: nil
-  defp parse_audience("{}"), do: %{}
+  defp parse_audience("null", _experiment_name), do: nil
+  defp parse_audience("{}", _experiment_name), do: %{}
 
-  defp parse_audience(audience) when is_binary(audience) do
+  defp parse_audience(audience, experiment_name) when is_binary(audience) do
     case Jason.decode(audience) do
       {:ok, decoded} ->
         decoded
 
       {:error, error} ->
         Logger.error(
-          "Failed to parse audience JSON at byte #{ABSmartly.Utils.decode_position(error)}"
+          "Failed to parse audience JSON of experiment #{inspect(experiment_name)} " <>
+            "at byte #{ABSmartly.Utils.decode_position(error)}"
         )
 
         %{"invalid" => true}
     end
   end
 
-  defp parse_audience(audience) when is_map(audience), do: audience
-  defp parse_audience(_), do: nil
+  defp parse_audience(audience, _experiment_name) when is_map(audience), do: audience
+  defp parse_audience(_audience, _experiment_name), do: nil
 
   # A unit experiment is exposed under its unit type, now; a switchback under
   # its serving unit, at the clock reading that chose its period.
@@ -2348,7 +2376,7 @@ defmodule ABSmartly.Context do
             cache
 
           audience ->
-            parsed = parse_audience(audience)
+            parsed = parse_audience(audience, experiment.name)
             if parsed, do: Map.put(cache, experiment.name, parsed), else: cache
         end
       end)
@@ -2357,7 +2385,7 @@ defmodule ABSmartly.Context do
       Enum.reduce(experiments, %{}, fn experiment, index ->
         keys_in_experiment =
           Enum.reduce(experiment.variants || [], MapSet.new(), fn variant, keys ->
-            config = parse_variant_config(variant["config"]) || %{}
+            config = parse_variant_config(variant["config"], experiment.name) || %{}
             Enum.reduce(Map.keys(config), keys, &MapSet.put(&2, &1))
           end)
 

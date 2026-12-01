@@ -72,7 +72,7 @@ defmodule ABSmartly.JSONExpr.Evaluator do
         eval_binary(op, args, vars)
 
       _ ->
-        Logger.warning("Unknown operator in expression: #{inspect(op)}")
+        Logger.warning("Unknown operator in expression (#{ABSmartly.Utils.json_type(op)} key)")
         nil
     end
   end
@@ -192,7 +192,7 @@ defmodule ABSmartly.JSONExpr.Evaluator do
   defp run_match(text, pattern) do
     if String.length(pattern) > @max_regex_length do
       Logger.warning(
-        "Regex pattern too long (#{String.length(pattern)}), rejecting: #{String.slice(pattern, 0, 100)}..."
+        "Regex pattern too long (#{String.length(pattern)} characters), rejecting it"
       )
 
       nil
@@ -207,18 +207,24 @@ defmodule ABSmartly.JSONExpr.Evaluator do
 
             nil ->
               Logger.error(
-                "Regex timeout (#{@regex_timeout_ms}ms): pattern=#{pattern}, text=#{String.slice(text, 0, 100)}"
+                "Regex timeout (#{@regex_timeout_ms}ms) on a #{String.length(pattern)}-character pattern"
               )
 
               nil
           end
 
         {:error, reason} ->
-          Logger.error("Invalid regex pattern: #{pattern}, reason: #{inspect(reason)}")
+          Logger.error("Invalid regex pattern (#{regex_error(reason)})")
           nil
       end
     end
   end
+
+  # The compile error's description and position, without the pattern.
+  defp regex_error({description, position}) when is_integer(position),
+    do: "#{List.to_string(List.wrap(description))} at position #{position}"
+
+  defp regex_error(_reason), do: "unparseable"
 
   @doc """
   Compare two values the way the JavaScript SDK's `Evaluator.compare` does.

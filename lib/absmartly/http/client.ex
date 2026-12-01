@@ -88,8 +88,10 @@ defmodule ABSmartly.HTTP.Client do
           error -> error
         end
 
+      # The message can quote the offending value, a goal property for example,
+      # so it is returned to the caller but not logged.
       {:error, %Jason.EncodeError{} = error} ->
-        Logger.error("Failed to encode events: #{Exception.message(error)}")
+        Logger.error("Failed to encode events as JSON")
         {:error, "Failed to encode events: #{Exception.message(error)}"}
     end
   end
