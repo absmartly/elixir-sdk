@@ -366,6 +366,31 @@ defmodule ABSmartly.JSONExpr.EvaluatorTest do
       {["\u00E9"], "e\u0301", false},
       {"cafe\u0301", "\u00E9", false},
       {%{"\u00E9" => 1}, "e\u0301", false},
+      {["a", "b"], "a ", false},
+      {"abcd", "bc ", false},
+      {%{"a" => 1}, "a ", false},
+      {[" a"], "a", false},
+      {" abc", " a", true},
+      {%{" a" => 1}, "a", false},
+      {"a  b", "a b", false},
+      {["e\u0301"], "\u00E9", false},
+      {%{"e\u0301" => 1}, "\u00E9", false},
+      {"caf\u00E9", "e\u0301", false},
+      {"cafe\u0301", "e", true},
+      # list haystack: each element is compared with the needle converted to
+      # the element's type; an element is never searched as a substring
+      {[1], "1abc", true},
+      {[1], true, true},
+      {[true], [1], true},
+      {["abcd"], "bc", false},
+      # map haystack: key presence, whatever the value; whole keys only; the
+      # needle converted as JS stringConvert does
+      {%{"a" => nil}, "a", true},
+      {%{"a" => false}, "a", true},
+      {%{"ab" => 1}, "a", false},
+      {%{"ab" => 1}, "b", false},
+      {%{"" => 1}, "", true},
+      {%{"2" => 1}, 2.0, true},
       # any other haystack gives null
       {1, 1, nil},
       {12, 1, nil},
@@ -386,6 +411,38 @@ defmodule ABSmartly.JSONExpr.EvaluatorTest do
 
         assert Evaluator.evaluate(expr, %{}) == expected,
                "#{op}(#{inspect(haystack)}, #{inspect(needle)})"
+      end
+    end
+
+    # The operand shape and evaluation order of a binary operator, the same
+    # for contains as for in (JS operators/binary.ts): the first two
+    # arguments are used, fewer than two (or a non-list) gives null, and the
+    # needle is not evaluated when the haystack is null.
+    test "contains takes its operands like in" do
+      for op <- ["in", "contains"] do
+        assert Evaluator.evaluate(
+                 %{op => [%{"value" => "abc"}, %{"value" => "b"}, %{"value" => "z"}]},
+                 %{}
+               ) == true
+
+        assert Evaluator.evaluate(%{op => [%{"value" => "abc"}]}, %{}) == nil
+        assert Evaluator.evaluate(%{op => %{"value" => "abc"}}, %{}) == nil
+        assert Evaluator.evaluate(%{op => []}, %{}) == nil
+
+        # The unknown operator would log a warning if it were evaluated.
+        evaluated =
+          ExUnit.CaptureLog.capture_log([level: :warning], fn ->
+            Evaluator.evaluate(%{"bogus" => 1}, %{})
+          end)
+
+        assert evaluated =~ "Unknown operator"
+
+        log =
+          ExUnit.CaptureLog.capture_log([level: :warning], fn ->
+            assert Evaluator.evaluate(%{op => [%{"value" => nil}, %{"bogus" => 1}]}, %{}) == nil
+          end)
+
+        assert log == "", op
       end
     end
 
