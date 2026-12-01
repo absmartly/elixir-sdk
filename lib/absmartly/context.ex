@@ -2588,11 +2588,14 @@ defmodule ABSmartly.Context do
     Enum.map_join(stacktrace, "\n", fn
       {module, function, args, location} ->
         arity = if is_list(args), do: length(args), else: args
-        "    #{Exception.format_mfa(module, function, arity)} #{format_location(location)}"
+
+        String.trim_trailing(
+          "    #{Exception.format_mfa(module, function, arity)} #{format_location(location)}"
+        )
 
       {fun, args, location} ->
         arity = if is_list(args), do: length(args), else: args
-        "    #{inspect(fun)}/#{arity} #{format_location(location)}"
+        String.trim_trailing("    #{inspect(fun)}/#{arity} #{format_location(location)}")
     end)
   end
 

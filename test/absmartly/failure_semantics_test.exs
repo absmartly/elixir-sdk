@@ -510,6 +510,34 @@ defmodule ABSmartly.FailureSemanticsTest do
       end
     end
 
+    # The same for any event: a handler with only a :ready clause crashes on
+    # the goal event, whose data (the goal name and properties) must not
+    # reach the log either.
+    test "a handler crashing on a non-error event does not log its data" do
+      handler = fn :ready, _ -> :ok end
+
+      {:ok, ctx} =
+        Context.start_link_async(
+          sdk_config("unused"),
+          %{context_config() | event_handler: handler},
+          data_fetcher: fn -> {:ok, @context_data} end
+        )
+
+      assert :ok = Context.wait_until_ready(ctx, 1_000)
+
+      messages =
+        ABSmartly.Test.LogProbe.with_probe(ctx, fn ->
+          :ok = Context.track(ctx, "secret-goal-marker", %{"secret-prop-marker" => 1})
+          collect_probe_messages([])
+        end)
+
+      assert Enum.any?(messages, &(&1 =~ "Event handler crashed for event goal")),
+             inspect(messages)
+
+      refute Enum.any?(messages, &(&1 =~ "secret-")), inspect(messages)
+      assert Process.alive?(ctx)
+    end
+
     test "malformed refresh data returns an error and keeps the context alive" do
       {:ok, ctx} =
         Context.start_link_async(sdk_config("unused"), context_config(),
