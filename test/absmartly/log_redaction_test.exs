@@ -154,7 +154,8 @@ defmodule ABSmartly.LogRedactionTest do
     regex = fn pattern -> filter.(%{"match" => [%{"var" => "text"}, %{"value" => pattern}]}) end
 
     messages = logged([self()], fn -> Matcher.evaluate(regex.("(#{@marker}"), attrs) end)
-    assert_redacted(messages, "Invalid regex pattern (missing ) at position")
+    # PCRE's wording differs across OTP releases; its position is stable.
+    assert_redacted(messages, ~r/Invalid regex pattern \(missing .* at position \d+\)/)
 
     long = @marker <> String.duplicate("x", 1_000)
     messages = logged([self()], fn -> Matcher.evaluate(regex.(long), attrs) end)
