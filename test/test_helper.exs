@@ -129,6 +129,11 @@ defmodule ABSmartly.Test.LogProbe do
 
   # The message of a received {:probe_log, event}, as a string.
   def message(%{msg: {:string, chardata}}), do: IO.chardata_to_string(chardata)
+  # A report as Logger prints it: Elixir's translation when present (as for
+  # OTP crash reports on newer releases), otherwise the report itself.
+  def message(%{msg: {:report, %{elixir_translation: translation}}}),
+    do: IO.chardata_to_string(translation)
+
   def message(%{msg: {:report, report}}), do: inspect(report)
 
   def message(%{msg: {format, args}}),
