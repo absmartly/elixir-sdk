@@ -162,11 +162,12 @@ defmodule ABSmartly.LogRedactionTest do
     assert_redacted(messages, "Regex pattern too long")
   end
 
-  # A catastrophic pattern with no time budget always times out, so the
-  # timeout log is driven for real, with the marker in pattern and text.
+  # A pattern that cannot match backtracks for far longer than a 0 ms budget
+  # (about 100 ms here), so it always times out; the marker is in both the
+  # pattern and the text.
   test "a regex timeout logs neither the pattern nor the text" do
-    text = String.duplicate("a", 40) <> @marker
-    pattern = "^(a|aa)+(#{@marker})?$"
+    text = String.duplicate("a", 40) <> "!" <> @marker
+    pattern = "^(a|aa)+(#{@marker})$"
 
     messages =
       logged([self()], fn ->
@@ -252,5 +253,28 @@ defmodule ABSmartly.LogRedactionTest do
     assert report =~ "Context terminating: Protocol.UndefinedError", report
     assert report =~ "set_attributes", report
     refute report =~ @marker
+  end
+
+  # Other termination reasons can carry data too: a raw error or exit term,
+  # and a {:shutdown, term}. The terminate log and crash report name the
+  # kind only.
+  test "terminate reasons carrying data are logged by kind" do
+    for {reason, expected} <- [
+          {{:crash, @marker}, "Context terminating: abnormal exit"},
+          {{:shutdown, @marker}, "Context terminating: :shutdown"}
+        ] do
+      ctx = start([experiment(%{})])
+      Process.unlink(ctx)
+      ref = Process.monitor(ctx)
+
+      messages =
+        logged([ctx], fn ->
+          :sys.terminate(ctx, reason)
+          assert_receive {:DOWN, ^ref, :process, ^ctx, ^reason}
+        end)
+
+      assert Enum.any?(messages, &(&1 == expected)), inspect(messages)
+      refute Enum.any?(messages, &(&1 =~ @marker)), inspect(messages)
+    end
   end
 end

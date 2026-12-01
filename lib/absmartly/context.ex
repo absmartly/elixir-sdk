@@ -949,6 +949,7 @@ defmodule ABSmartly.Context do
   def format_status(status) do
     status
     |> Map.update(:message, nil, &message_tag/1)
+    |> Map.update(:reason, nil, &crash_reason/1)
     |> Map.update(:state, nil, fn
       %__MODULE__{} = state ->
         %{
@@ -968,14 +969,20 @@ defmodule ABSmartly.Context do
 
   # The last message names its call (`{:set_attribute, ...}`), not its
   # arguments, which can be attribute values or experiment data.
-  defp message_tag({:"$gen_call", _from, request}), do: {:call, message_tag(request)}
-  defp message_tag({:"$gen_cast", request}), do: {:cast, message_tag(request)}
-
   defp message_tag(message) when is_tuple(message) and tuple_size(message) > 0,
     do: if(is_atom(elem(message, 0)), do: elem(message, 0), else: :tuple)
 
   defp message_tag(message) when is_atom(message), do: message
   defp message_tag(_message), do: :message
+
+  # OTP's report prints the crash reason, and an exception's message can hold
+  # the value that caused it: keep only the exception module.
+  defp crash_reason(%{__exception__: true} = exception),
+    do: %RuntimeError{message: inspect(exception.__struct__)}
+
+  defp crash_reason(reason) when is_atom(reason), do: reason
+  defp crash_reason({:shutdown, _}), do: :shutdown
+  defp crash_reason(_reason), do: :abnormal
 
   @impl true
   def terminate(reason, state) do
