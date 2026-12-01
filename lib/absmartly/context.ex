@@ -1287,12 +1287,14 @@ defmodule ABSmartly.Context do
       {:ok, decoded} when is_map(decoded) ->
         decoded
 
-      {:ok, decoded} ->
-        Logger.warning("Variant config decoded but not a map: #{inspect(decoded)}")
+      {:ok, _decoded} ->
+        Logger.warning("Variant config is valid JSON but not an object; ignoring it")
         nil
 
       {:error, error} ->
-        Logger.error("Failed to parse variant config JSON: #{inspect(error)}, config: #{config}")
+        Logger.error(
+          "Failed to parse variant config JSON at byte #{ABSmartly.Utils.decode_position(error)}"
+        )
 
         nil
     end
@@ -1343,7 +1345,9 @@ defmodule ABSmartly.Context do
         decoded
 
       {:error, error} ->
-        Logger.error("Failed to parse custom field JSON: #{inspect(error)}, value: #{value}")
+        Logger.error(
+          "Failed to parse custom field JSON at byte #{ABSmartly.Utils.decode_position(error)}"
+        )
 
         nil
     end
@@ -1393,7 +1397,7 @@ defmodule ABSmartly.Context do
           {:ok, %{state | exposures: [], goals: [], exposure_count: 0, goal_count: 0}}
 
         {:error, reason} ->
-          Logger.error("Failed to publish events, keeping them queued: #{inspect(reason)}")
+          Logger.error("Failed to publish events, keeping them queued")
           emit_event(state, :error, reason)
           {{:error, reason}, state}
       end
@@ -1589,8 +1593,8 @@ defmodule ABSmartly.Context do
         :ok ->
           Logger.info("Successfully published pending data on terminate")
 
-        {:error, reason} ->
-          Logger.error("Failed to publish on terminate: #{inspect(reason)}")
+        {:error, _reason} ->
+          Logger.error("Failed to publish on terminate")
       end
     end
   end
@@ -2298,7 +2302,9 @@ defmodule ABSmartly.Context do
         decoded
 
       {:error, error} ->
-        Logger.error("Failed to parse audience JSON: #{inspect(error)}, audience: #{audience}")
+        Logger.error(
+          "Failed to parse audience JSON at byte #{ABSmartly.Utils.decode_position(error)}"
+        )
 
         %{"invalid" => true}
     end

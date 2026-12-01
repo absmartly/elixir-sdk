@@ -234,7 +234,7 @@ defmodule ABSmartly.Types do
         other ->
           Logger.warning(
             "Ignoring assignmentRules for experiment #{inspect(map["name"])}: " <>
-              "expected a JSON string but got #{inspect(other)}"
+              "expected a JSON string but got #{ABSmartly.Utils.json_type(other)}"
           )
 
           nil

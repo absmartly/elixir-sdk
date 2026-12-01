@@ -552,6 +552,58 @@ defmodule ABSmartly.FailureSemanticsTest do
       end
     end
 
+    # Installing a fetched response can fail after the SDK has parsed parts of
+    # it (here a switchback without unitType whose first variant config is
+    # malformed JSON and whose second variant is not a map). No parser or
+    # refresh log may print the rejected values or a decode error that
+    # carries them; the caller and :error callback still get the reason.
+    test "a rejected fetched switchback does not log its variant configuration" do
+      switchback = %{
+        "id" => 9,
+        "name" => "sb_rejected",
+        "iteration" => 1,
+        "seedHi" => 1,
+        "seedLo" => 2,
+        "split" => [0.5, 0.5],
+        "trafficSeedHi" => 3,
+        "trafficSeedLo" => 4,
+        "trafficSplit" => [0.0, 1.0],
+        "fullOnVariant" => 0,
+        "applications" => [%{"name" => "website"}],
+        "randomizationType" => "switchback",
+        "switchbackClusters" => %Jason.OrderedObject{values: [{"user_id", "city"}]},
+        "switchbackStartAt" => 0,
+        "switchbackPeriodMs" => 3_600_000,
+        "variants" => [%{"name" => "A", "config" => ~s({"secret-variant-marker": )}, 7]
+      }
+
+      {:ok, calls} = Agent.start_link(fn -> 0 end)
+
+      fetcher = fn ->
+        case Agent.get_and_update(calls, &{&1, &1 + 1}) do
+          0 -> {:ok, @context_data}
+          _ -> {:ok, %{"experiments" => [switchback]}}
+        end
+      end
+
+      {:ok, ctx} =
+        Context.start_link_async(sdk_config("unused"), context_config(), data_fetcher: fetcher)
+
+      assert :ok = Context.wait_until_ready(ctx, 1_000)
+      experiments = Context.data(ctx).experiments
+
+      messages =
+        ABSmartly.Test.LogProbe.with_probe(ctx, fn ->
+          assert {:error, "Invalid context data" <> _} = Context.refresh(ctx)
+          collect_probe_messages([])
+        end)
+
+      assert Enum.any?(messages, &(&1 =~ "Failed to refresh context")), inspect(messages)
+      refute Enum.any?(messages, &(&1 =~ "secret-variant-marker")), inspect(messages)
+      assert_received {:context_event, :error, "Invalid context data" <> _}
+      assert Context.data(ctx).experiments == experiments
+    end
+
     test "malformed refresh data returns an error and keeps the context alive" do
       {:ok, ctx} =
         Context.start_link_async(sdk_config("unused"), context_config(),

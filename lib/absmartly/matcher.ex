@@ -52,13 +52,13 @@ defmodule ABSmartly.Matcher do
       other ->
         # Like the JavaScript SDK: a filter that is neither an array nor an
         # object cannot be evaluated, so it is neither a match nor a mismatch.
-        Logger.error("Filter key is not a list or map: #{inspect(other)}")
+        Logger.error("Filter key is not a list or map (got #{ABSmartly.Utils.json_type(other)})")
         nil
     end
   end
 
   def evaluate(filter, _attributes) do
-    Logger.error("Invalid filter type: #{inspect(filter)}")
+    Logger.error("Invalid filter type (got #{ABSmartly.Utils.json_type(filter)})")
     false
   end
 
@@ -84,7 +84,10 @@ defmodule ABSmartly.Matcher do
         nil
 
       {:error, error} ->
-        Logger.error("Failed to parse assignmentRules JSON: #{inspect(error)}")
+        Logger.error(
+          "Failed to parse assignmentRules JSON at byte #{ABSmartly.Utils.decode_position(error)}"
+        )
+
         nil
     end
   end
