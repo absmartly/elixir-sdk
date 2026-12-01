@@ -325,6 +325,7 @@ defmodule ABSmartly.JSONExpr.EvaluatorTest do
       {["1", "2"], 2, true},
       {["a", "b"], "b", true},
       {["a", "b"], "B", false},
+      {["A", "B"], "b", false},
       {[true, false], true, true},
       {[true], false, false},
       {[true], 1, true},
@@ -351,6 +352,8 @@ defmodule ABSmartly.JSONExpr.EvaluatorTest do
       # map haystack: a key equal to the needle converted to a string
       {%{"a" => 1, "b" => 2}, "a", true},
       {%{"a" => 1}, "c", false},
+      {%{"a" => 1}, "A", false},
+      {%{"A" => 1}, "a", false},
       {%{"1" => true}, 1, true},
       {%{"true" => 1}, true, true},
       {%{}, "a", false},
