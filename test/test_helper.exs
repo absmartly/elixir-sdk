@@ -66,33 +66,62 @@ ExUnit.start()
 
 defmodule ABSmartly.Test.LogProbe do
   @moduledoc false
-  # Forwards the log events of the given processes to the test process,
-  # through a logger handler of its own. Unlike ExUnit.CaptureLog, it neither
-  # swaps the global :default handler (which races other async tests) nor
-  # sees other processes' logs.
+  # One handler for the suite; subscribers change without reconfiguring
+  # Logger. Monitor each subscriber so a killed test cannot leave a probe.
+  use GenServer
 
-  def log(event, %{config: %{test: test}}), do: send(test, {:probe_log, event})
+  def start do
+    {:ok, _} = GenServer.start(__MODULE__, nil, name: __MODULE__)
+    :logger.add_handler(__MODULE__, __MODULE__, %{level: :all})
+  end
 
-  # Runs `fun` with the probe on `pids`; returns `fun`'s result. Read the
-  # events with `assert_receive {:probe_log, event}`.
+  @impl true
+  def init(nil) do
+    :ets.new(__MODULE__, [:named_table, :protected, :set, read_concurrency: true])
+    {:ok, %{}}
+  end
+
+  def log(event, _config) do
+    pid = event.meta[:pid]
+
+    for {_ref, test, pids} <- :ets.tab2list(__MODULE__),
+        pid in pids,
+        do: send(test, {:probe_log, event})
+
+    :ok
+  end
+
   def with_probe(pids, fun) do
-    id = :"log_probe_#{System.unique_integer([:positive])}"
-    pids = List.wrap(pids)
-
-    :ok =
-      :logger.add_handler(id, __MODULE__, %{
-        level: :all,
-        config: %{test: self()},
-        filters: [
-          only: {fn event, pids -> if event.meta[:pid] in pids, do: event, else: :stop end, pids}
-        ]
-      })
+    ref = GenServer.call(__MODULE__, {:subscribe, self(), List.wrap(pids)})
 
     try do
       fun.()
     after
-      :logger.remove_handler(id)
+      GenServer.call(__MODULE__, {:unsubscribe, ref})
     end
+  end
+
+  def subscribers, do: GenServer.call(__MODULE__, :subscribers)
+
+  @impl true
+  def handle_call({:subscribe, test, pids}, _from, state) do
+    ref = Process.monitor(test)
+    :ets.insert(__MODULE__, {ref, test, pids})
+    {:reply, ref, Map.put(state, ref, test)}
+  end
+
+  def handle_call({:unsubscribe, ref}, _from, state) do
+    Process.demonitor(ref, [:flush])
+    :ets.delete(__MODULE__, ref)
+    {:reply, :ok, Map.delete(state, ref)}
+  end
+
+  def handle_call(:subscribers, _from, state), do: {:reply, Map.values(state), state}
+
+  @impl true
+  def handle_info({:DOWN, ref, :process, _pid, _reason}, state) do
+    :ets.delete(__MODULE__, ref)
+    {:noreply, Map.delete(state, ref)}
   end
 
   # The message of a received {:probe_log, event}, as a string.
@@ -102,6 +131,8 @@ defmodule ABSmartly.Test.LogProbe do
   def message(%{msg: {format, args}}),
     do: format |> :io_lib.format(args) |> IO.chardata_to_string()
 end
+
+:ok = ABSmartly.Test.LogProbe.start()
 
 defmodule ABSmartly.SwitchbackTestSupport do
   @moduledoc """
