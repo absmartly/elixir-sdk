@@ -162,16 +162,21 @@ defmodule ABSmartly.LogRedactionTest do
     assert_redacted(messages, "Regex pattern too long")
   end
 
-  # A pattern that cannot match backtracks for far longer than a 0 ms budget
-  # (about 100 ms here), so it always times out; the marker is in both the
-  # pattern and the text.
+  # A pattern that cannot match backtracks far longer than a 0 ms budget (or,
+  # on newer OTP releases, stops at PCRE's match limit), so it always times
+  # out; the marker is in both the pattern and the text.
   test "a regex timeout logs neither the pattern nor the text" do
     text = String.duplicate("a", 40) <> "!" <> @marker
     pattern = "^(a|aa)+(#{@marker})$"
 
     messages =
       logged([self()], fn ->
-        assert ABSmartly.JSONExpr.Evaluator.run_match(text, pattern, 0) == nil
+        {elapsed_us, result} =
+          :timer.tc(fn -> ABSmartly.JSONExpr.Evaluator.run_match(text, pattern, 0) end)
+
+        assert result == nil
+        # The budget is honoured: a 0 ms budget returns at once.
+        assert elapsed_us < 50_000
       end)
 
     assert_redacted(messages, ~r/Regex timeout \(0ms\) on a \d+-character pattern/)
@@ -253,6 +258,46 @@ defmodule ABSmartly.LogRedactionTest do
     assert report =~ "Context terminating: Protocol.UndefinedError", report
     assert report =~ "set_attributes", report
     refute report =~ @marker
+  end
+
+  # An exception that carries the bad value (an attribute name that is a
+  # map holding the marker) is reported by its module only.
+  test "a crash report names the exception, not the value in it" do
+    ctx = start([experiment(%{})])
+    Process.unlink(ctx)
+    ref = Process.monitor(ctx)
+
+    messages =
+      logged([ctx], fn ->
+        catch_exit(Context.set_attribute(ctx, %{"n" => @marker}, 1))
+        assert_receive {:DOWN, ^ref, :process, ^ctx, _reason}
+      end)
+
+    report = Enum.join(messages, "\n")
+    assert report =~ "** (RuntimeError) Protocol.UndefinedError", report
+    refute report =~ @marker
+  end
+
+  # A stop with an atom reason keeps it; a raw Erlang error keeps its kind.
+  test "a crash report keeps an atom reason and a raw error's kind" do
+    for {reason, expected} <- [
+          {:custom_stop, "** (stop) :custom_stop"},
+          {{{:case_clause, @marker}, [{__MODULE__, :f, 0, []}]}, "** (stop) :case_clause"}
+        ] do
+      ctx = start([experiment(%{})])
+      Process.unlink(ctx)
+      ref = Process.monitor(ctx)
+
+      messages =
+        logged([ctx], fn ->
+          :sys.terminate(ctx, reason)
+          assert_receive {:DOWN, ^ref, :process, ^ctx, _}
+        end)
+
+      report = Enum.join(messages, "\n")
+      assert report =~ expected, report
+      refute report =~ @marker
+    end
   end
 
   # Other termination reasons can carry data too: a raw error or exit term,

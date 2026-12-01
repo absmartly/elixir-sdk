@@ -982,6 +982,8 @@ defmodule ABSmartly.Context do
 
   defp crash_reason(reason) when is_atom(reason), do: reason
   defp crash_reason({:shutdown, _}), do: :shutdown
+  # A raw Erlang error such as {{:case_clause, value}, stack}: keep its kind.
+  defp crash_reason({{kind, _}, stack}) when is_atom(kind) and is_list(stack), do: kind
   defp crash_reason(_reason), do: :abnormal
 
   @impl true
