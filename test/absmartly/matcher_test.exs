@@ -45,8 +45,9 @@ defmodule ABSmartly.MatcherTest do
     end
   end
 
-  # `contains` is `in` under another name, haystack first, in both places a
-  # JSON expression is read: audience filters and assignment-rule conditions.
+  # `contains` matches as `in` does, haystack first, in audiences and in rule
+  # conditions: each row's expected result holds for both operators (a match
+  # selects the rule's variant, no match falls through).
   test "contains matches as in does in audiences and rule conditions" do
     attrs = [
       %{"name" => "tags", "value" => ["beta", "pro"]},
@@ -56,60 +57,33 @@ defmodule ABSmartly.MatcherTest do
 
     vars = Map.new(attrs, &{&1["name"], &1["value"]})
 
-    for {haystack, needle} <- [
-          {"tags", "beta"},
-          {"tags", "gamma"},
-          {"email", "@example.com"},
-          {"email", "@other.com"},
-          {"flags", "beta"},
-          {"flags", "alpha"},
-          {"missing", "beta"}
-        ] do
-      expr = fn op -> %{op => [%{"var" => haystack}, %{"value" => needle}]} end
+    for {haystack, needle, matches} <- [
+          {"tags", "beta", true},
+          {"tags", "gamma", false},
+          {"email", "@example.com", true},
+          {"email", "@other.com", false},
+          {"flags", "beta", true},
+          {"flags", "alpha", false},
+          {"missing", "beta", false}
+        ],
+        op <- ["in", "contains"] do
+      condition = %{op => [%{"var" => haystack}, %{"value" => needle}]}
 
-      assert Matcher.evaluate(%{"filter" => [expr.("contains")]}, attrs) ==
-               Matcher.evaluate(%{"filter" => [expr.("in")]}, attrs)
+      rule = %{
+        "name" => "r",
+        "type" => "assign",
+        "conditions" => condition,
+        "environments" => [],
+        "variant" => 1
+      }
 
-      rule = fn op ->
-        [
-          %{
-            "name" => "r",
-            "type" => "assign",
-            "conditions" => expr.(op),
-            "environments" => [],
-            "variant" => 1
-          }
-        ]
-      end
+      label = "#{op}(#{haystack}, #{needle})"
 
-      assert Matcher.evaluate_rules(rule.("contains"), "production", vars) ==
-               Matcher.evaluate_rules(rule.("in"), "production", vars)
-    end
+      assert Matcher.evaluate(%{"filter" => [condition]}, attrs) == matches, label
 
-    # A match is a match, not just the two operators agreeing: in an audience
-    # and in a rule condition, a matching needle matches (the rule selects
-    # its variant) and another does not, for both operators.
-    for op <- ["in", "contains"] do
-      filter = fn needle ->
-        %{"filter" => [%{op => [%{"var" => "tags"}, %{"value" => needle}]}]}
-      end
-
-      rule = fn needle ->
-        [
-          %{
-            "name" => "r",
-            "type" => "assign",
-            "conditions" => %{op => [%{"var" => "tags"}, %{"value" => needle}]},
-            "environments" => [],
-            "variant" => 1
-          }
-        ]
-      end
-
-      assert Matcher.evaluate(filter.("beta"), attrs) == true, op
-      assert Matcher.evaluate(filter.("gamma"), attrs) == false, op
-      assert Matcher.evaluate_rules(rule.("beta"), "production", vars) == {:variant, 1}, op
-      assert Matcher.evaluate_rules(rule.("gamma"), "production", vars) == nil, op
+      assert Matcher.evaluate_rules([rule], "production", vars) ==
+               if(matches, do: {:variant, 1}, else: nil),
+             label
     end
   end
 

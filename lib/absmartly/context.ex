@@ -2561,24 +2561,47 @@ defmodule ABSmartly.Context do
     if state.event_handler do
       # Deliver synchronously so events are observable immediately after the
       # operation that produced them returns (e.g. track() -> goal event).
+      # A crashing handler is logged without its data, the exception message
+      # or stack-frame arguments: any of them can hold the event data, such
+      # as a rejected collector response in an :error reason.
       try do
         state.event_handler.(event_type, data)
       rescue
         exception ->
           Logger.error("""
           Event handler crashed for event #{event_type}
-          Exception: #{Exception.format(:error, exception, __STACKTRACE__)}
+          Exception: #{inspect(exception.__struct__)}
+          #{redacted_stacktrace(__STACKTRACE__)}
           Data: <redacted>
           """)
       catch
-        kind, reason ->
-          Logger.error(
-            "Event handler for #{event_type} exited with #{inspect(kind)}: #{inspect(reason)}"
-          )
+        kind, _reason ->
+          Logger.error("Event handler for #{event_type} exited with #{inspect(kind)}")
       end
     end
 
     :ok
+  end
+
+  # Each frame as module.function/arity and location, never its arguments.
+  defp redacted_stacktrace(stacktrace) do
+    Enum.map_join(stacktrace, "\n", fn
+      {module, function, args, location} ->
+        arity = if is_list(args), do: length(args), else: args
+        "    #{Exception.format_mfa(module, function, arity)} #{format_location(location)}"
+
+      {fun, args, location} ->
+        arity = if is_list(args), do: length(args), else: args
+        "    #{inspect(fun)}/#{arity} #{format_location(location)}"
+    end)
+  end
+
+  defp format_location(location) do
+    case {location[:file], location[:line]} do
+      {nil, _} -> ""
+      {file, nil} -> "(#{file})"
+      {file, line} -> "(#{file}:#{line})"
+    end
   end
 
   # --- switchbacks ------------------------------------------------------------

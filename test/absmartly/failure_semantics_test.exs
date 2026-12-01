@@ -71,6 +71,15 @@ defmodule ABSmartly.FailureSemanticsTest do
     {ctx, endpoint}
   end
 
+  defp collect_probe_messages(acc) do
+    receive do
+      {:probe_log, event} ->
+        collect_probe_messages([ABSmartly.Test.LogProbe.message(event) | acc])
+    after
+      50 -> Enum.reverse(acc)
+    end
+  end
+
   defp exposure_names(event_map), do: Enum.map(event_map["exposures"], & &1["name"])
 
   describe "publish/1 when the publisher fails" do
@@ -443,6 +452,62 @@ defmodule ABSmartly.FailureSemanticsTest do
       # Data passed to refresh/2 only returns the error, as before.
       assert {:error, _} = Context.refresh(ctx, %{"experiments" => %{"x" => 1}})
       refute_received {:context_event, :error, _}
+    end
+
+    # The event reason can hold a rejected response; a handler that crashes
+    # on the :error event (one with only :ready and :refresh clauses, one
+    # raising with the reason in its message, one that throws and one that
+    # exits) must not get it into any log.
+    test "a crashing :error handler does not log the rejected response" do
+      handlers = [
+        fn
+          :ready, _ -> :ok
+          :refresh, _ -> :ok
+        end,
+        fn
+          :error, reason -> raise ArgumentError, "bad reason #{reason}"
+          _, _ -> :ok
+        end,
+        fn
+          :error, reason -> throw({:handler, reason})
+          _, _ -> :ok
+        end,
+        fn
+          :error, reason -> exit({:handler, reason})
+          _, _ -> :ok
+        end
+      ]
+
+      for handler <- handlers do
+        {:ok, calls} = Agent.start_link(fn -> 0 end)
+
+        fetcher = fn ->
+          case Agent.get_and_update(calls, &{&1, &1 + 1}) do
+            0 -> {:ok, @context_data}
+            _ -> {:ok, [%{"config" => "secret-config-marker"}]}
+          end
+        end
+
+        {:ok, ctx} =
+          Context.start_link_async(
+            sdk_config("unused"),
+            %{context_config() | event_handler: handler},
+            data_fetcher: fetcher
+          )
+
+        assert :ok = Context.wait_until_ready(ctx, 1_000)
+
+        messages =
+          ABSmartly.Test.LogProbe.with_probe(ctx, fn ->
+            assert {:error, reason} = Context.refresh(ctx)
+            assert reason =~ "secret-config-marker"
+            collect_probe_messages([])
+          end)
+
+        assert Enum.any?(messages, &(&1 =~ "Event handler")), inspect(messages)
+        refute Enum.any?(messages, &(&1 =~ "secret-config-marker")), inspect(messages)
+        assert Process.alive?(ctx)
+      end
     end
 
     test "malformed refresh data returns an error and keeps the context alive" do
