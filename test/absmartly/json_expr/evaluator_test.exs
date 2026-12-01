@@ -430,19 +430,13 @@ defmodule ABSmartly.JSONExpr.EvaluatorTest do
         assert Evaluator.evaluate(%{op => []}, %{}) == nil
 
         # The unknown operator would log a warning if it were evaluated.
-        evaluated =
-          ExUnit.CaptureLog.capture_log([level: :warning], fn ->
-            Evaluator.evaluate(%{"bogus" => 1}, %{})
-          end)
+        ABSmartly.Test.LogProbe.with_probe(self(), fn ->
+          Evaluator.evaluate(%{"bogus" => 1}, %{})
+          assert_receive {:probe_log, %{level: :warning}}
 
-        assert evaluated =~ "Unknown operator"
-
-        log =
-          ExUnit.CaptureLog.capture_log([level: :warning], fn ->
-            assert Evaluator.evaluate(%{op => [%{"value" => nil}, %{"bogus" => 1}]}, %{}) == nil
-          end)
-
-        assert log == "", op
+          assert Evaluator.evaluate(%{op => [%{"value" => nil}, %{"bogus" => 1}]}, %{}) == nil
+          refute_receive {:probe_log, _}, 20, op
+        end)
       end
     end
 

@@ -387,12 +387,12 @@ defmodule ABSmartly.FailureSemanticsTest do
       assert_received {:context_event, :ready, _}
       experiments = Context.data(ctx).experiments
 
-      log =
-        ExUnit.CaptureLog.capture_log(fn ->
-          assert {:error, "HTTP 503"} = Context.refresh(ctx)
-        end)
+      ABSmartly.Test.LogProbe.with_probe(ctx, fn ->
+        assert {:error, "HTTP 503"} = Context.refresh(ctx)
+        assert_receive {:probe_log, %{level: :error} = event}
+        assert ABSmartly.Test.LogProbe.message(event) =~ "Failed to refresh context"
+      end)
 
-      assert log =~ "Failed to refresh context"
       assert_received {:context_event, :error, "HTTP 503"}
       refute_received {:context_event, :error, _}
       refute_received {:context_event, :refresh, _}
@@ -417,14 +417,14 @@ defmodule ABSmartly.FailureSemanticsTest do
       assert_received {:context_event, :ready, _}
       experiments = Context.data(ctx).experiments
 
-      log =
-        ExUnit.CaptureLog.capture_log(fn ->
+      reason =
+        ABSmartly.Test.LogProbe.with_probe(ctx, fn ->
           assert {:error, "Invalid context data" <> _ = reason} = Context.refresh(ctx)
-          send(self(), {:reason, reason})
+          assert_receive {:probe_log, %{level: :error} = event}
+          assert ABSmartly.Test.LogProbe.message(event) =~ "Failed to refresh context"
+          reason
         end)
 
-      assert_received {:reason, reason}
-      assert log =~ "Failed to refresh context"
       assert_received {:context_event, :error, ^reason}
       refute_received {:context_event, :error, _}
       assert Context.data(ctx).experiments == experiments

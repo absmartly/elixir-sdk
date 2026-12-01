@@ -64,6 +64,45 @@ end
 
 ExUnit.start()
 
+defmodule ABSmartly.Test.LogProbe do
+  @moduledoc false
+  # Forwards the log events of the given processes to the test process,
+  # through a logger handler of its own. Unlike ExUnit.CaptureLog, it neither
+  # swaps the global :default handler (which races other async tests) nor
+  # sees other processes' logs.
+
+  def log(event, %{config: %{test: test}}), do: send(test, {:probe_log, event})
+
+  # Runs `fun` with the probe on `pids`; returns `fun`'s result. Read the
+  # events with `assert_receive {:probe_log, event}`.
+  def with_probe(pids, fun) do
+    id = :"log_probe_#{System.unique_integer([:positive])}"
+    pids = List.wrap(pids)
+
+    :ok =
+      :logger.add_handler(id, __MODULE__, %{
+        level: :all,
+        config: %{test: self()},
+        filters: [
+          only: {fn event, pids -> if event.meta[:pid] in pids, do: event, else: :stop end, pids}
+        ]
+      })
+
+    try do
+      fun.()
+    after
+      :logger.remove_handler(id)
+    end
+  end
+
+  # The message of a received {:probe_log, event}, as a string.
+  def message(%{msg: {:string, chardata}}), do: IO.chardata_to_string(chardata)
+  def message(%{msg: {:report, report}}), do: inspect(report)
+
+  def message(%{msg: {format, args}}),
+    do: format |> :io_lib.format(args) |> IO.chardata_to_string()
+end
+
 defmodule ABSmartly.SwitchbackTestSupport do
   @moduledoc """
   Helpers shared by the switchback tests (a port of the Java SDK's
