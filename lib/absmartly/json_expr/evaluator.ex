@@ -5,8 +5,9 @@ defmodule ABSmartly.JSONExpr.Evaluator do
   Mirrors the JavaScript SDK's `jsonexpr` (src/jsonexpr): the same operators,
   the same type conversions and the same `null` results. Supported operators:
   and, or, not, null, var, value, eq, gt, gte, lt, lte, in, match,
-  semver_eq, semver_gt, semver_gte, semver_lt, semver_lte, plus `contains`
-  (an alias of `in`, haystack first).
+  semver_eq, semver_gt, semver_gte, semver_lt, semver_lte, plus `contains`,
+  which is identical to `in`: the same `[haystack, needle]` operands, in that
+  order, and the same result in every case.
 
   - A list expression is an implicit `and`; a map expression is dispatched on
     its operator key; anything else evaluates to `nil`.

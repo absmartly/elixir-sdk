@@ -22,6 +22,8 @@ Adds switchback experiments. Every 1.0.0 public API and behavior is kept: experi
 
 - `ABSmartly.Switchback.Json.normalize/1` converts ordered decoded context data back to plain maps while preserving each experiment’s ordered `switchbackClusters`. `decode/1` uses it internally; use `decode/1` for JSON text.
 
+- **`contains` in audiences and assignment-rule conditions is verified identical to `in`.** Both take `[haystack, needle]` in that order and give the same result for list, string, map and null haystacks (checked against the JavaScript SDK's `in` on 42 cases). 1.0.0 already behaved this way; 1.1.0 adds tests that run every `in` case through `contains`.
+
 ### Changed
 
 - **Switchback experiments are no longer served as unit experiments.** 1.0.0 gave a switchback experiment a sticky variant for its `unitType`, and a switchback without a `unitType` failed the whole context (`Missing required experiment fields`), so every experiment served control. Units in running switchback experiments now get the scheduled variant of their cluster, change variant each period and get one exposure per period. Experiments that are not switchbacks are unchanged.

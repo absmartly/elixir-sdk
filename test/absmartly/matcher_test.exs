@@ -45,6 +45,54 @@ defmodule ABSmartly.MatcherTest do
     end
   end
 
+  # `contains` is `in` under another name, haystack first, in both places a
+  # JSON expression is read: audience filters and assignment-rule conditions.
+  test "contains matches as in does in audiences and rule conditions" do
+    attrs = [
+      %{"name" => "tags", "value" => ["beta", "pro"]},
+      %{"name" => "email", "value" => "ana@example.com"},
+      %{"name" => "flags", "value" => %{"beta" => true}}
+    ]
+
+    vars = Map.new(attrs, &{&1["name"], &1["value"]})
+
+    for {haystack, needle} <- [
+          {"tags", "beta"},
+          {"tags", "gamma"},
+          {"email", "@example.com"},
+          {"email", "@other.com"},
+          {"flags", "beta"},
+          {"flags", "alpha"},
+          {"missing", "beta"}
+        ] do
+      expr = fn op -> %{op => [%{"var" => haystack}, %{"value" => needle}]} end
+
+      assert Matcher.evaluate(%{"filter" => [expr.("contains")]}, attrs) ==
+               Matcher.evaluate(%{"filter" => [expr.("in")]}, attrs)
+
+      rule = fn op ->
+        [
+          %{
+            "name" => "r",
+            "type" => "assign",
+            "conditions" => expr.(op),
+            "environments" => [],
+            "variant" => 1
+          }
+        ]
+      end
+
+      assert Matcher.evaluate_rules(rule.("contains"), "production", vars) ==
+               Matcher.evaluate_rules(rule.("in"), "production", vars)
+    end
+
+    assert Matcher.evaluate(
+             %{"filter" => [%{"contains" => [%{"var" => "tags"}, %{"value" => "beta"}]}]},
+             attrs
+           ) ==
+             true
+  end
+
   describe "parse_rules/1" do
     test "returns the rules list" do
       rules = [%{"type" => "assign", "variant" => 1}]

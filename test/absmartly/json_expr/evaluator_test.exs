@@ -312,15 +312,84 @@ defmodule ABSmartly.JSONExpr.EvaluatorTest do
       assert Evaluator.evaluate(expr, %{}) == nil
     end
 
-    test "contains is an alias for in (haystack-first)" do
-      assert Evaluator.evaluate(%{"contains" => [%{"value" => [1, 2, 3]}, %{"value" => 2}]}, %{}) ==
-               true
+    # Every `in` case, [haystack, needle, expected], each also run through
+    # `contains`, which must give the same result (the owner's cross-SDK
+    # rule; JS operators/in.ts).
+    @in_cases [
+      # list haystack: an element that compares equal, converting the needle
+      # to the element's type and comparing lists and maps by value (JS compare)
+      {[1, 2, 3], 2, true},
+      {[1, 2, 3], 4, false},
+      {[1, 2, 3], 2.0, true},
+      {[1, 2, 3], "2", true},
+      {["1", "2"], 2, true},
+      {["a", "b"], "b", true},
+      {["a", "b"], "B", false},
+      {[true, false], true, true},
+      {[true], false, false},
+      {[true], 1, true},
+      {[nil, 1], 1, true},
+      {[[1], [2]], [2], true},
+      {[%{"a" => 1}], %{"a" => 1}, true},
+      {[], 1, false},
+      # string haystack: a substring of the needle converted to a string
+      {"abcd", "bc", true},
+      {"abcd", "xyz", false},
+      {"abcd", "", true},
+      {"", "", true},
+      {"", "a", false},
+      {"abc123", 123, true},
+      {"abc123", 12.0, true},
+      {"abc1.5", 1.5, true},
+      {"is true", true, true},
+      {"is false", false, true},
+      {"naïve café", "é", true},
+      {"abc", [1], false},
+      {"abc", %{}, false},
+      # map haystack: a key equal to the needle converted to a string
+      {%{"a" => 1, "b" => 2}, "a", true},
+      {%{"a" => 1}, "c", false},
+      {%{"1" => true}, 1, true},
+      {%{"true" => 1}, true, true},
+      {%{}, "a", false},
+      {%{"a" => 1}, [1], false},
+      # any other haystack gives null
+      {1, 1, nil},
+      {12, 1, nil},
+      {true, true, nil},
+      {1.5, 1.5, nil},
+      # a null operand gives null
+      {nil, 1, nil},
+      {[1, 2], nil, nil},
+      {"abc", nil, nil},
+      {%{"a" => 1}, nil, nil},
+      {nil, nil, nil}
+    ]
 
-      assert Evaluator.evaluate(%{"contains" => [%{"value" => "abcd"}, %{"value" => "bc"}]}, %{}) ==
-               true
+    test "contains gives the same result as in for every in case" do
+      for {haystack, needle, expected} <- @in_cases,
+          op <- ["in", "contains"] do
+        expr = %{op => [%{"value" => haystack}, %{"value" => needle}]}
 
-      assert Evaluator.evaluate(%{"contains" => [%{"value" => [1, 2, 3]}, %{"value" => 4}]}, %{}) ==
-               false
+        assert Evaluator.evaluate(expr, %{}) == expected,
+               "#{op}(#{inspect(haystack)}, #{inspect(needle)})"
+      end
+    end
+
+    test "contains reads its operands in the same order as in, from variables too" do
+      vars = %{"tags" => ["beta", "pro"], "name" => "alpha-beta", "flags" => %{"beta" => true}}
+
+      for haystack <- ["tags", "name", "flags"],
+          needle <- ["beta", "gamma"] do
+        args = [%{"var" => haystack}, %{"value" => needle}]
+        swapped = [%{"value" => needle}, %{"var" => haystack}]
+
+        assert Evaluator.evaluate(%{"contains" => args}, vars) ==
+                 Evaluator.evaluate(%{"in" => args}, vars)
+
+        assert Evaluator.evaluate(%{"contains" => swapped}, vars) ==
+                 Evaluator.evaluate(%{"in" => swapped}, vars)
+      end
     end
   end
 
