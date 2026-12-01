@@ -376,7 +376,8 @@ defmodule ABSmartly.FailureSemanticsTest do
       fetcher = fn ->
         case Agent.get_and_update(calls, &{&1, &1 + 1}) do
           0 -> {:ok, @context_data}
-          _ -> {:error, "HTTP 503"}
+          # A fetch error whose reason could carry response data.
+          _ -> {:error, "HTTP 503 secret-fetch-marker"}
         end
       end
 
@@ -388,13 +389,15 @@ defmodule ABSmartly.FailureSemanticsTest do
       experiments = Context.data(ctx).experiments
 
       ABSmartly.Test.LogProbe.with_probe(ctx, fn ->
-        assert {:error, "HTTP 503"} = Context.refresh(ctx)
+        assert {:error, "HTTP 503 secret-fetch-marker"} = Context.refresh(ctx)
         assert_receive {:probe_log, %{level: :error} = event}
-        assert ABSmartly.Test.LogProbe.message(event) =~ "Failed to refresh context"
+        message = ABSmartly.Test.LogProbe.message(event)
+        assert message =~ "Failed to refresh context"
+        refute message =~ "secret-fetch-marker"
         refute_receive {:probe_log, _}, 20
       end)
 
-      assert_received {:context_event, :error, "HTTP 503"}
+      assert_received {:context_event, :error, "HTTP 503 secret-fetch-marker"}
       refute_received {:context_event, :error, _}
       refute_received {:context_event, :refresh, _}
       assert Context.data(ctx).experiments == experiments

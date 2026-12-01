@@ -71,6 +71,9 @@ defmodule ABSmartly.Test.LogProbeTest do
 
     refute self() in LogProbe.subscribers()
 
+    assert_raise RuntimeError, fn -> LogProbe.with_probe(self(), fn -> raise "probe body" end) end
+    refute self() in LogProbe.subscribers()
+
     {pid, ref} =
       spawn_monitor(fn ->
         LogProbe.with_probe(self(), fn ->
