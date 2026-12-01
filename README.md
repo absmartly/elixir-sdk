@@ -52,7 +52,8 @@ alias ABSmartly.SDK
   application: "website",
   environment: "production",
   timeout: 5000,
-  retries: 3
+  retries: 3,
+  application_version: "1042"
 )
 ```
 
@@ -66,6 +67,7 @@ alias ABSmartly.SDK
 | application  | `String`  |  &#9989;  |  `nil`  | The name of the application where the SDK is installed. Applications are created on the Web Console and should match the applications where your experiments will be running. |
 | retries      | `Integer` | &#10060;  |   `5`   | Number of retry attempts for failed HTTP requests                                                                                                                             |
 | timeout      | `Integer` | &#10060;  | `3000`  | Connection timeout in milliseconds                                                                                                                                            |
+| application_version | `String` or `Integer` | &#10060; | `nil` | Your application's version, sent as the `X-Application-Version` header. Only a whole number of 1 to 18 digits is sent; anything else (such as `"1.2.3"`) is sent as `0`. |
 
 ## Creating a New Context
 
@@ -335,7 +337,7 @@ The ABsmartly SDK supports custom event logging for debugging, analytics, or int
 
 | Event      | When                                         | Data                                 |
 |------------|----------------------------------------------|--------------------------------------|
-| `error`    | Context data fails to load, or `publish/1` / `finalize/1` fails | Error reason                         |
+| `error`    | Context data fails to load, the `refresh/1` fetch fails, or `publish/1` / `finalize/1` fails | Error reason                         |
 | `ready`    | Context turns ready                          | ContextData used to initialize       |
 | `refresh`  | `refresh/2` succeeds                         | ContextData used to refresh          |
 | `publish`  | `publish/1` succeeds                         | Published events data                |

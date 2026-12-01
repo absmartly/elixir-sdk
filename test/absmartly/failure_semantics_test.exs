@@ -368,6 +368,38 @@ defmodule ABSmartly.FailureSemanticsTest do
       refute Process.alive?(ctx)
     end
 
+    # As in the JavaScript and Java SDKs, a refresh whose fetch fails logs an
+    # :error event (once), returns the error and keeps the current data.
+    test "a failed refresh fetch emits an :error event and keeps the data" do
+      {:ok, calls} = Agent.start_link(fn -> 0 end)
+
+      fetcher = fn ->
+        case Agent.get_and_update(calls, &{&1, &1 + 1}) do
+          0 -> {:ok, @context_data}
+          _ -> {:error, "HTTP 503"}
+        end
+      end
+
+      {:ok, ctx} =
+        Context.start_link_async(sdk_config("unused"), context_config(), data_fetcher: fetcher)
+
+      assert :ok = Context.wait_until_ready(ctx, 1_000)
+      assert_received {:context_event, :ready, _}
+      experiments = Context.data(ctx).experiments
+
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          assert {:error, "HTTP 503"} = Context.refresh(ctx)
+        end)
+
+      assert log =~ "Failed to refresh context"
+      assert_received {:context_event, :error, "HTTP 503"}
+      refute_received {:context_event, :error, _}
+      refute_received {:context_event, :refresh, _}
+      assert Context.data(ctx).experiments == experiments
+      refute Context.is_failed?(ctx)
+    end
+
     test "malformed refresh data returns an error and keeps the context alive" do
       {:ok, ctx} =
         Context.start_link_async(sdk_config("unused"), context_config(),

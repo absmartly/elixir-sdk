@@ -14,7 +14,8 @@ defmodule ABSmartly.Types do
             environment: String.t(),
             retries: non_neg_integer(),
             timeout: non_neg_integer(),
-            publisher: module()
+            publisher: module(),
+            application_version: String.t() | non_neg_integer() | nil
           }
 
     @enforce_keys [:endpoint, :api_key, :application, :environment]
@@ -25,7 +26,10 @@ defmodule ABSmartly.Types do
       :environment,
       retries: 5,
       timeout: 3000,
-      publisher: ABSmartly.DefaultContextPublisher
+      publisher: ABSmartly.DefaultContextPublisher,
+      # Sent as X-Application-Version when it is a whole number of 1 to 18
+      # digits; otherwise (or nil) the header is "0".
+      application_version: nil
     ]
   end
 

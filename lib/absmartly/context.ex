@@ -829,6 +829,10 @@ defmodule ABSmartly.Context do
             handle_call({:refresh, new_data}, nil, state)
 
           {:error, reason} ->
+            # As the JavaScript and Java SDKs do, a failed refresh is logged
+            # as an error event; the context keeps its current data.
+            Logger.error("Failed to refresh context: #{inspect(reason)}")
+            emit_event(state, :error, reason)
             {:reply, {:error, reason}, state}
         end
 
@@ -1412,24 +1416,47 @@ defmodule ABSmartly.Context do
     Code.ensure_loaded(publisher)
     derived = publish_deadline(sdk_config)
 
-    if function_exported?(publisher, :publish, 7), do: derived, else: max(derived, 5_000)
+    if function_exported?(publisher, :publish, 7) or function_exported?(publisher, :publish, 8),
+      do: derived,
+      else: max(derived, 5_000)
   end
 
   defp call_publisher(publisher, c, event_map) do
     Code.ensure_loaded(publisher)
 
-    if function_exported?(publisher, :publish, 7) do
-      publisher.publish(
-        c.endpoint,
-        c.api_key,
-        c.application,
-        c.environment,
-        event_map,
-        c.retries,
-        c.timeout
-      )
-    else
-      publisher.publish(c.endpoint, c.api_key, c.application, c.environment, event_map, c.retries)
+    cond do
+      function_exported?(publisher, :publish, 8) ->
+        publisher.publish(
+          c.endpoint,
+          c.api_key,
+          c.application,
+          c.environment,
+          event_map,
+          c.retries,
+          c.timeout,
+          Map.get(c, :application_version)
+        )
+
+      function_exported?(publisher, :publish, 7) ->
+        publisher.publish(
+          c.endpoint,
+          c.api_key,
+          c.application,
+          c.environment,
+          event_map,
+          c.retries,
+          c.timeout
+        )
+
+      true ->
+        publisher.publish(
+          c.endpoint,
+          c.api_key,
+          c.application,
+          c.environment,
+          event_map,
+          c.retries
+        )
     end
   end
 
@@ -1445,7 +1472,8 @@ defmodule ABSmartly.Context do
         state.sdk_config.application,
         state.sdk_config.environment,
         state.sdk_config.retries,
-        state.sdk_config.timeout
+        state.sdk_config.timeout,
+        Map.get(state.sdk_config, :application_version)
       )
     end
   rescue
@@ -2074,7 +2102,9 @@ defmodule ABSmartly.Context do
     end
   end
 
-  defp unit_type(experiment), do: experiment.unit_type || "session_id"
+  # An experiment without a unit type has no unit, as in the JavaScript SDK:
+  # it is never randomized and its exposure's unit is null.
+  defp unit_type(experiment), do: experiment.unit_type
 
   defp rules_environment(state) do
     case Map.get(state.sdk_config, :environment) do

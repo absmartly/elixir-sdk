@@ -32,10 +32,11 @@ defmodule ABSmartly.HTTP.Client do
         application,
         environment,
         retries \\ 3,
-        timeout \\ @default_timeout
+        timeout \\ @default_timeout,
+        application_version \\ nil
       ) do
     url = "#{endpoint}/context"
-    headers = build_headers(api_key, application, environment)
+    headers = build_headers(api_key, application, environment, application_version)
 
     query_params = %{
       "application" => application,
@@ -70,10 +71,11 @@ defmodule ABSmartly.HTTP.Client do
         environment,
         events,
         retries \\ 3,
-        timeout \\ @default_timeout
+        timeout \\ @default_timeout,
+        application_version \\ nil
       ) do
     url = "#{endpoint}/context"
-    headers = build_headers(api_key, application, environment)
+    headers = build_headers(api_key, application, environment, application_version)
 
     case Jason.encode(events) do
       {:ok, body} ->
@@ -101,12 +103,30 @@ defmodule ABSmartly.HTTP.Client do
     [timeout: timeout, recv_timeout: timeout, hackney: [pool: false]]
   end
 
-  defp build_headers(api_key, application, environment) do
+  @doc """
+  The `X-Application-Version` header value for a configured application
+  version. The collector reads the header as a 64-bit integer and rejects
+  anything else, so, as in the Java and JavaScript SDKs, only a whole number
+  of 1 to 18 digits (a non-negative integer, or a string of ASCII digits,
+  ignoring surrounding whitespace) is sent; anything else, such as
+  `"1.2.3"`, and `nil` give `"0"`.
+  """
+  def application_version_header(version) when is_integer(version),
+    do: application_version_header(Integer.to_string(version))
+
+  def application_version_header(version) when is_binary(version) do
+    trimmed = String.trim(version)
+    if trimmed =~ ~r/\A[0-9]{1,18}\z/, do: trimmed, else: "0"
+  end
+
+  def application_version_header(_version), do: "0"
+
+  defp build_headers(api_key, application, environment, application_version) do
     [
       {"X-API-Key", api_key},
       {"X-Application", application},
       {"X-Environment", environment},
-      {"X-Application-Version", "0"},
+      {"X-Application-Version", application_version_header(application_version)},
       {"X-Agent", @agent},
       {"Content-Type", "application/json"}
     ]

@@ -75,7 +75,8 @@ defmodule ABSmartly.SDK do
       application: Keyword.fetch!(opts, :application),
       environment: Keyword.fetch!(opts, :environment),
       timeout: Keyword.get(opts, :timeout, 3000),
-      retries: Keyword.get(opts, :retries, 5)
+      retries: Keyword.get(opts, :retries, 5),
+      application_version: Keyword.get(opts, :application_version)
     }
   end
 
@@ -96,7 +97,8 @@ defmodule ABSmartly.SDK do
            config.application,
            config.environment,
            config.retries,
-           config.timeout
+           config.timeout,
+           config.application_version
          ) do
       {:ok, data} ->
         case convert_context_data(data) do

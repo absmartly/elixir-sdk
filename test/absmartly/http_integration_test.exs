@@ -70,6 +70,64 @@ defmodule ABSmartly.HTTPIntegrationTest do
     {:ok, server: server}
   end
 
+  test "application_version_header/1 sends only a whole number of 1 to 18 digits" do
+    for {version, expected} <- [
+          {"1", "1"},
+          {"0", "0"},
+          {" 42 ", "42"},
+          {"007", "007"},
+          {String.duplicate("9", 18), String.duplicate("9", 18)},
+          {String.duplicate("9", 19), "0"},
+          {123_456_789_012_345_678, "123456789012345678"},
+          {1_234_567_890_123_456_789, "0"},
+          {-1, "0"},
+          {"-1", "0"},
+          {"+1", "0"},
+          {"1.2.3", "0"},
+          {"1.0", "0"},
+          {"", "0"},
+          {"١٢", "0"},
+          {1.0, "0"},
+          {nil, "0"},
+          {:v1, "0"}
+        ] do
+      assert ABSmartly.HTTP.Client.application_version_header(version) == expected,
+             inspect(version)
+    end
+  end
+
+  # As in the Java and JavaScript SDKs: the configured application version is
+  # sent on the context GET, a refresh GET and the publish PUT when it is a
+  # whole number of 1 to 18 digits; otherwise the header is "0".
+  test "the application_version option sets X-Application-Version", %{server: server} do
+    endpoint = "http://127.0.0.1:#{server.port}"
+
+    for {version, expected} <- [{"1234", "1234"}, {42, "42"}, {"1.2.3", "0"}, {nil, "0"}] do
+      {:ok, sdk} =
+        SDK.new(
+          endpoint: endpoint,
+          api_key: "test-api-key",
+          application: "website",
+          environment: "test",
+          retries: 0,
+          application_version: version
+        )
+
+      {:ok, ctx} = SDK.create_context(sdk, %{"session_id" => "u1"})
+      assert Context.treatment(ctx, "exp_test_ab") in 0..1
+      :ok = Context.refresh(ctx)
+      :ok = Context.publish(ctx)
+
+      requests = collect_requests(3, [])
+      assert Enum.map(requests, & &1.method) |> Enum.sort() == ["GET", "GET", "PUT"]
+
+      for request <- requests,
+          do: assert(header(request, "x-application-version") == expected, inspect(version))
+
+      GenServer.stop(ctx)
+    end
+  end
+
   test "real HTTP client hits local server with the wire contract", %{server: server} do
     endpoint = "http://127.0.0.1:#{server.port}"
 
