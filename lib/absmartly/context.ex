@@ -825,21 +825,25 @@ defmodule ABSmartly.Context do
 
       :ok ->
         # As the JavaScript and Java SDKs do, a refresh that fails, to fetch
-        # or to install what it fetched, is logged as an error event; the
-        # context keeps its current data.
-        reply =
-          case run_fetch(state) do
-            {:ok, new_data} -> handle_call({:refresh, new_data}, nil, state)
-            {:error, reason} -> {:reply, {:error, reason}, state}
-          end
+        # or to install what it fetched, emits an error event and keeps the
+        # current data. The log names the step but never the reason: a
+        # rejected response's reason can carry its configuration values.
+        case run_fetch(state) do
+          {:ok, new_data} ->
+            case apply_refresh(state, new_data) do
+              {:reply, {:error, reason}, state} ->
+                Logger.error("Failed to refresh context: the fetched context data is invalid")
+                emit_event(state, :error, reason)
+                {:reply, {:error, reason}, state}
 
-        case reply do
-          {:reply, {:error, reason}, state} ->
-            Logger.error("Failed to refresh context: #{inspect(reason)}")
-            {:reply, {:error, reason}, emit_error(state, reason)}
+              ok ->
+                ok
+            end
 
-          ok ->
-            ok
+          {:error, reason} ->
+            Logger.error("Failed to refresh context: the context fetch failed")
+            emit_event(state, :error, reason)
+            {:reply, {:error, reason}, state}
         end
 
       error ->
@@ -2550,11 +2554,6 @@ defmodule ABSmartly.Context do
       GenServer.reply(waiter, {:error, reason})
     end
 
-    state
-  end
-
-  defp emit_error(state, reason) do
-    emit_event(state, :error, reason)
     state
   end
 

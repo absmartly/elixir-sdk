@@ -4,39 +4,50 @@ defmodule ABSmartly.Test.LogProbeTest do
   alias ABSmartly.Test.LogProbe
   require Logger
 
-  test "overlapping probes leave Logger's handler configuration unchanged" do
-    handlers = :logger.get_handler_ids() |> Enum.sort()
+  # Async-safe: checks only the probe's own handler and subscriptions, not
+  # the global handler list that other tests may legitimately change.
+  test "overlapping probes keep the probe handler and leave no subscriptions" do
+    {:ok, config} = :logger.get_handler_config(LogProbe)
     parent = self()
 
-    for _ <- 1..100 do
-      workers =
-        for _ <- 1..2 do
-          spawn_monitor(fn ->
-            LogProbe.with_probe(self(), fn ->
-              send(parent, {:ready, self()})
+    seen =
+      for _ <- 1..100, reduce: [] do
+        seen ->
+          workers =
+            for _ <- 1..2 do
+              spawn_monitor(fn ->
+                LogProbe.with_probe(self(), fn ->
+                  send(parent, {:ready, self()})
 
-              receive do
-                :go -> :ok
-              end
+                  receive do
+                    :go -> :ok
+                  end
 
-              Logger.warning("probe overlap")
+                  Logger.warning("probe overlap")
 
-              receive do
-                {:probe_log, _} -> :ok
-              after
-                1000 -> exit(:missing_log)
-              end
-            end)
-          end)
-        end
+                  receive do
+                    {:probe_log, _} -> :ok
+                  after
+                    1000 -> exit(:missing_log)
+                  end
+                end)
+              end)
+            end
 
-      for {pid, _} <- workers, do: assert_receive({:ready, ^pid})
-      for {pid, _} <- workers, do: send(pid, :go)
-      for {pid, ref} <- workers, do: assert_receive({:DOWN, ^ref, :process, ^pid, :normal}, 2000)
-    end
+          for {pid, _} <- workers, do: assert_receive({:ready, ^pid})
+          for {pid, _} <- workers, do: send(pid, :go)
 
-    assert Enum.sort(:logger.get_handler_ids()) == handlers
-    assert {:ok, _} = :logger.get_handler_config(LogProbe)
+          for {pid, ref} <- workers,
+              do: assert_receive({:DOWN, ^ref, :process, ^pid, :normal}, 2000)
+
+          Enum.map(workers, &elem(&1, 0)) ++ seen
+      end
+
+    assert :logger.get_handler_config(LogProbe) == {:ok, config}
+
+    assert length(seen) == 200
+    subscribers = LogProbe.subscribers()
+    for pid <- seen, do: refute(pid in subscribers)
     Logger.flush()
   end
 
@@ -59,7 +70,6 @@ defmodule ABSmartly.Test.LogProbeTest do
     end)
 
     refute self() in LogProbe.subscribers()
-    refute Enum.any?(:ets.tab2list(LogProbe), fn {_ref, owner, _pids} -> owner == self() end)
 
     {pid, ref} =
       spawn_monitor(fn ->
@@ -74,7 +84,6 @@ defmodule ABSmartly.Test.LogProbeTest do
     Process.exit(pid, :kill)
     assert_receive {:DOWN, ^ref, :process, ^pid, :killed}
     await_removed(pid, 100)
-    refute Enum.any?(:ets.tab2list(LogProbe), fn {_ref, owner, _pids} -> owner == pid end)
   end
 
   defp await_removed(pid, remaining) do

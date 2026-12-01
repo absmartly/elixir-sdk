@@ -391,6 +391,7 @@ defmodule ABSmartly.FailureSemanticsTest do
         assert {:error, "HTTP 503"} = Context.refresh(ctx)
         assert_receive {:probe_log, %{level: :error} = event}
         assert ABSmartly.Test.LogProbe.message(event) =~ "Failed to refresh context"
+        refute_receive {:probe_log, _}, 20
       end)
 
       assert_received {:context_event, :error, "HTTP 503"}
@@ -406,7 +407,8 @@ defmodule ABSmartly.FailureSemanticsTest do
       fetcher = fn ->
         case Agent.get_and_update(calls, &{&1, &1 + 1}) do
           0 -> {:ok, @context_data}
-          _ -> {:ok, %{"experiments" => %{"not" => "a list"}}}
+          # A JSON array, whose rejection message echoes the payload.
+          _ -> {:ok, [%{"config" => "secret-config-marker"}]}
         end
       end
 
@@ -417,11 +419,17 @@ defmodule ABSmartly.FailureSemanticsTest do
       assert_received {:context_event, :ready, _}
       experiments = Context.data(ctx).experiments
 
+      # The log names the failure but never copies the rejected response,
+      # which can carry configuration; the event reason still has it.
       reason =
         ABSmartly.Test.LogProbe.with_probe(ctx, fn ->
           assert {:error, "Invalid context data" <> _ = reason} = Context.refresh(ctx)
+          assert reason =~ "secret-config-marker"
           assert_receive {:probe_log, %{level: :error} = event}
-          assert ABSmartly.Test.LogProbe.message(event) =~ "Failed to refresh context"
+          message = ABSmartly.Test.LogProbe.message(event)
+          assert message =~ "Failed to refresh context"
+          refute message =~ "secret-config-marker"
+          refute_receive {:probe_log, _}, 20
           reason
         end)
 
@@ -746,6 +754,42 @@ defmodule ABSmartly.FailureSemanticsTest do
 
       assert Context.shutdown_timeout(%{cfg | publisher: ABSmartly.DefaultContextPublisher}) >=
                2_000
+    end
+
+    # A custom publisher that implements publish/8 is called through
+    # Context.publish/1 with the SDK timeout and the configured application
+    # version (before publish/7 and publish/6).
+    test "a custom publish/8 publisher receives the timeout and application version" do
+      defmodule VersionPublisher do
+        def publish(endpoint, _k, _a, _env, event_map, retries, timeout, version) do
+          send(
+            String.to_existing_atom(endpoint),
+            {:publish8, event_map, retries, timeout, version}
+          )
+
+          :ok
+        end
+
+        def publish(_e, _k, _a, _env, _events, _r, _t), do: raise("publish/7 called")
+        def publish(_e, _k, _a, _env, _events, _r), do: raise("publish/6 called")
+      end
+
+      name = :"version_publisher_#{System.unique_integer([:positive])}"
+      Process.register(self(), name)
+
+      cfg = %{
+        sdk_config(Atom.to_string(name))
+        | publisher: VersionPublisher,
+          timeout: 100,
+          retries: 2,
+          application_version: 42
+      }
+
+      data = Types.ContextData.from_map(@context_data)
+      {:ok, ctx} = Context.start_link(cfg, data, context_config())
+      :ok = Context.track(ctx, "goal", %{})
+      assert :ok = Context.publish(ctx)
+      assert_receive {:publish8, %{"goals" => [%{"name" => "goal"}]}, 2, 100, 42}
     end
 
     # A publisher with publish/7 or publish/8 gets the SDK timeout, so its

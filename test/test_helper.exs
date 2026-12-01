@@ -66,8 +66,10 @@ ExUnit.start()
 
 defmodule ABSmartly.Test.LogProbe do
   @moduledoc false
-  # One handler for the suite; subscribers change without reconfiguring
-  # Logger. Monitor each subscriber so a killed test cannot leave a probe.
+  # One logger handler for the whole suite, so tests never reconfigure Logger
+  # while others log (ExUnit.CaptureLog and per-test handlers race on OTP 27).
+  # Subscriptions live in one ETS table, owned and cleaned up by this server,
+  # which monitors each subscriber so a killed test leaves nothing behind.
   use GenServer
 
   def start do
@@ -78,7 +80,7 @@ defmodule ABSmartly.Test.LogProbe do
   @impl true
   def init(nil) do
     :ets.new(__MODULE__, [:named_table, :protected, :set, read_concurrency: true])
-    {:ok, %{}}
+    {:ok, nil}
   end
 
   def log(event, _config) do
@@ -91,6 +93,8 @@ defmodule ABSmartly.Test.LogProbe do
     :ok
   end
 
+  # Runs `fun` with the events logged by `pids` forwarded to the caller as
+  # {:probe_log, event}; returns `fun`'s result.
   def with_probe(pids, fun) do
     ref = GenServer.call(__MODULE__, {:subscribe, self(), List.wrap(pids)})
 
@@ -101,27 +105,26 @@ defmodule ABSmartly.Test.LogProbe do
     end
   end
 
-  def subscribers, do: GenServer.call(__MODULE__, :subscribers)
+  # The processes currently subscribed (read from the routing table itself).
+  def subscribers, do: for({_ref, test, _pids} <- :ets.tab2list(__MODULE__), do: test)
 
   @impl true
   def handle_call({:subscribe, test, pids}, _from, state) do
     ref = Process.monitor(test)
     :ets.insert(__MODULE__, {ref, test, pids})
-    {:reply, ref, Map.put(state, ref, test)}
+    {:reply, ref, state}
   end
 
   def handle_call({:unsubscribe, ref}, _from, state) do
     Process.demonitor(ref, [:flush])
     :ets.delete(__MODULE__, ref)
-    {:reply, :ok, Map.delete(state, ref)}
+    {:reply, :ok, state}
   end
-
-  def handle_call(:subscribers, _from, state), do: {:reply, Map.values(state), state}
 
   @impl true
   def handle_info({:DOWN, ref, :process, _pid, _reason}, state) do
     :ets.delete(__MODULE__, ref)
-    {:noreply, Map.delete(state, ref)}
+    {:noreply, state}
   end
 
   # The message of a received {:probe_log, event}, as a string.

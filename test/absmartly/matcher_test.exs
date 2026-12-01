@@ -86,11 +86,31 @@ defmodule ABSmartly.MatcherTest do
                Matcher.evaluate_rules(rule.("in"), "production", vars)
     end
 
-    assert Matcher.evaluate(
-             %{"filter" => [%{"contains" => [%{"var" => "tags"}, %{"value" => "beta"}]}]},
-             attrs
-           ) ==
-             true
+    # A match is a match, not just the two operators agreeing: in an audience
+    # and in a rule condition, a matching needle matches (the rule selects
+    # its variant) and another does not, for both operators.
+    for op <- ["in", "contains"] do
+      filter = fn needle ->
+        %{"filter" => [%{op => [%{"var" => "tags"}, %{"value" => needle}]}]}
+      end
+
+      rule = fn needle ->
+        [
+          %{
+            "name" => "r",
+            "type" => "assign",
+            "conditions" => %{op => [%{"var" => "tags"}, %{"value" => needle}]},
+            "environments" => [],
+            "variant" => 1
+          }
+        ]
+      end
+
+      assert Matcher.evaluate(filter.("beta"), attrs) == true, op
+      assert Matcher.evaluate(filter.("gamma"), attrs) == false, op
+      assert Matcher.evaluate_rules(rule.("beta"), "production", vars) == {:variant, 1}, op
+      assert Matcher.evaluate_rules(rule.("gamma"), "production", vars) == nil, op
+    end
   end
 
   describe "parse_rules/1" do
