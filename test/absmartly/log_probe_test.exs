@@ -58,6 +58,9 @@ defmodule ABSmartly.Test.LogProbeTest do
       assert LogProbe.message(event) == "own probe"
     end)
 
+    refute self() in LogProbe.subscribers()
+    refute Enum.any?(:ets.tab2list(LogProbe), fn {_ref, owner, _pids} -> owner == self() end)
+
     {pid, ref} =
       spawn_monitor(fn ->
         LogProbe.with_probe(self(), fn ->
@@ -71,6 +74,7 @@ defmodule ABSmartly.Test.LogProbeTest do
     Process.exit(pid, :kill)
     assert_receive {:DOWN, ^ref, :process, ^pid, :killed}
     await_removed(pid, 100)
+    refute Enum.any?(:ets.tab2list(LogProbe), fn {_ref, owner, _pids} -> owner == pid end)
   end
 
   defp await_removed(pid, remaining) do
