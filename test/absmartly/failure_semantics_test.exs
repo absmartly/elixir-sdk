@@ -368,6 +368,240 @@ defmodule ABSmartly.FailureSemanticsTest do
       refute Process.alive?(ctx)
     end
 
+    # As in the JavaScript and Java SDKs, a refresh whose fetch fails logs an
+    # :error event (once), returns the error and keeps the current data.
+    test "a failed refresh fetch emits an :error event and keeps the data" do
+      {:ok, calls} = Agent.start_link(fn -> 0 end)
+
+      fetcher = fn ->
+        case Agent.get_and_update(calls, &{&1, &1 + 1}) do
+          0 -> {:ok, @context_data}
+          # A fetch error whose reason could carry response data.
+          _ -> {:error, "HTTP 503 secret-fetch-marker"}
+        end
+      end
+
+      {:ok, ctx} =
+        Context.start_link_async(sdk_config("unused"), context_config(), data_fetcher: fetcher)
+
+      assert :ok = Context.wait_until_ready(ctx, 1_000)
+      assert_received {:context_event, :ready, _}
+      experiments = Context.data(ctx).experiments
+
+      ABSmartly.Test.LogProbe.with_probe(ctx, fn ->
+        assert {:error, "HTTP 503 secret-fetch-marker"} = Context.refresh(ctx)
+        assert_receive {:probe_log, %{level: :error} = event}
+        message = ABSmartly.Test.LogProbe.message(event)
+        assert message =~ "Failed to refresh context"
+        refute message =~ "secret-fetch-marker"
+        refute_receive {:probe_log, _}, 20
+      end)
+
+      assert_received {:context_event, :error, "HTTP 503 secret-fetch-marker"}
+      refute_received {:context_event, :error, _}
+      refute_received {:context_event, :refresh, _}
+      assert Context.data(ctx).experiments == experiments
+      refute Context.is_failed?(ctx)
+    end
+
+    test "a refresh that fetches malformed data emits an :error event and keeps the data" do
+      {:ok, calls} = Agent.start_link(fn -> 0 end)
+
+      fetcher = fn ->
+        case Agent.get_and_update(calls, &{&1, &1 + 1}) do
+          0 -> {:ok, @context_data}
+          # A JSON array, whose rejection message echoes the payload.
+          _ -> {:ok, [%{"config" => "secret-config-marker"}]}
+        end
+      end
+
+      {:ok, ctx} =
+        Context.start_link_async(sdk_config("unused"), context_config(), data_fetcher: fetcher)
+
+      assert :ok = Context.wait_until_ready(ctx, 1_000)
+      assert_received {:context_event, :ready, _}
+      experiments = Context.data(ctx).experiments
+
+      # The log names the failure but never copies the rejected response,
+      # which can carry configuration; the event reason still has it.
+      reason =
+        ABSmartly.Test.LogProbe.with_probe(ctx, fn ->
+          assert {:error, "Invalid context data" <> _ = reason} = Context.refresh(ctx)
+          assert reason =~ "secret-config-marker"
+          assert_receive {:probe_log, %{level: :error} = event}
+          message = ABSmartly.Test.LogProbe.message(event)
+          assert message =~ "Failed to refresh context"
+          refute message =~ "secret-config-marker"
+          refute_receive {:probe_log, _}, 20
+          reason
+        end)
+
+      assert_received {:context_event, :error, ^reason}
+      refute_received {:context_event, :error, _}
+      assert Context.data(ctx).experiments == experiments
+
+      # Data passed to refresh/2 only returns the error, as before.
+      assert {:error, _} = Context.refresh(ctx, %{"experiments" => %{"x" => 1}})
+      refute_received {:context_event, :error, _}
+    end
+
+    # The event reason can hold a rejected response; a handler that crashes
+    # on the :error event (one with only :ready and :refresh clauses, one
+    # raising with the reason in its message, one that throws and one that
+    # exits) must not get it into any log.
+    test "a crashing :error handler does not log the rejected response" do
+      handlers = [
+        fn
+          :ready, _ -> :ok
+          :refresh, _ -> :ok
+        end,
+        fn
+          :error, reason -> raise ArgumentError, "bad reason #{reason}"
+          _, _ -> :ok
+        end,
+        fn
+          :error, reason -> throw({:handler, reason})
+          _, _ -> :ok
+        end,
+        fn
+          :error, reason -> exit({:handler, reason})
+          _, _ -> :ok
+        end
+      ]
+
+      for handler <- handlers do
+        {:ok, calls} = Agent.start_link(fn -> 0 end)
+
+        fetcher = fn ->
+          case Agent.get_and_update(calls, &{&1, &1 + 1}) do
+            0 -> {:ok, @context_data}
+            _ -> {:ok, [%{"config" => "secret-config-marker"}]}
+          end
+        end
+
+        {:ok, ctx} =
+          Context.start_link_async(
+            sdk_config("unused"),
+            %{context_config() | event_handler: handler},
+            data_fetcher: fetcher
+          )
+
+        assert :ok = Context.wait_until_ready(ctx, 1_000)
+
+        messages =
+          ABSmartly.Test.LogProbe.with_probe(ctx, fn ->
+            assert {:error, reason} = Context.refresh(ctx)
+            assert reason =~ "secret-config-marker"
+            ABSmartly.Test.LogProbe.drain()
+          end)
+
+        assert Enum.any?(messages, &(&1 =~ "Event handler")), inspect(messages)
+        refute Enum.any?(messages, &(&1 =~ "secret-config-marker")), inspect(messages)
+        assert Process.alive?(ctx)
+      end
+    end
+
+    # The same for any event: a handler with only a :ready clause crashes on
+    # the goal event, whose data (the goal name and properties) must not
+    # reach the log either.
+    test "a handler crashing on a non-error event does not log its data" do
+      handlers = [
+        fn :ready, _ -> :ok end,
+        fn
+          :goal, goal -> raise ArgumentError, "bad goal #{goal.name}"
+          _, _ -> :ok
+        end,
+        fn
+          :goal, goal -> throw({:handler, goal.name})
+          _, _ -> :ok
+        end,
+        fn
+          :goal, goal -> exit({:handler, goal.name})
+          _, _ -> :ok
+        end
+      ]
+
+      for handler <- handlers do
+        {:ok, ctx} =
+          Context.start_link_async(
+            sdk_config("unused"),
+            %{context_config() | event_handler: handler},
+            data_fetcher: fn -> {:ok, @context_data} end
+          )
+
+        assert :ok = Context.wait_until_ready(ctx, 1_000)
+
+        messages =
+          ABSmartly.Test.LogProbe.with_probe(ctx, fn ->
+            :ok = Context.track(ctx, "secret-goal-marker", %{"secret-prop-marker" => 1})
+            ABSmartly.Test.LogProbe.drain()
+          end)
+
+        assert Enum.any?(messages, &(&1 =~ "Event handler")), inspect(messages)
+        refute Enum.any?(messages, &(&1 =~ "secret-")), inspect(messages)
+        assert Process.alive?(ctx)
+      end
+    end
+
+    # Installing a fetched response can fail after the SDK has parsed parts of
+    # it (here a switchback without unitType whose first variant config is
+    # malformed JSON and whose second variant is not a map). No parser or
+    # refresh log may print the rejected values or a decode error that
+    # carries them; the caller and :error callback still get the reason.
+    test "a rejected fetched switchback does not log its variant configuration" do
+      switchback = %{
+        "id" => 9,
+        "name" => "sb_rejected",
+        "iteration" => 1,
+        "seedHi" => 1,
+        "seedLo" => 2,
+        "split" => [0.5, 0.5],
+        "trafficSeedHi" => 3,
+        "trafficSeedLo" => 4,
+        "trafficSplit" => [0.0, 1.0],
+        "fullOnVariant" => 0,
+        "applications" => [%{"name" => "website"}],
+        "randomizationType" => "switchback",
+        "switchbackClusters" => %Jason.OrderedObject{values: [{"user_id", "city"}]},
+        "switchbackStartAt" => 0,
+        "switchbackPeriodMs" => 3_600_000,
+        "variants" => [%{"name" => "A", "config" => ~s({"secret-variant-marker": )}, 7]
+      }
+
+      {:ok, calls} = Agent.start_link(fn -> 0 end)
+
+      fetcher = fn ->
+        case Agent.get_and_update(calls, &{&1, &1 + 1}) do
+          0 -> {:ok, @context_data}
+          _ -> {:ok, %{"experiments" => [switchback]}}
+        end
+      end
+
+      {:ok, ctx} =
+        Context.start_link_async(sdk_config("unused"), context_config(), data_fetcher: fetcher)
+
+      assert :ok = Context.wait_until_ready(ctx, 1_000)
+      experiments = Context.data(ctx).experiments
+
+      messages =
+        ABSmartly.Test.LogProbe.with_probe(ctx, fn ->
+          assert {:error, "Invalid context data" <> _} = Context.refresh(ctx)
+          ABSmartly.Test.LogProbe.drain()
+        end)
+
+      assert Enum.any?(
+               messages,
+               &(&1 =~
+                   ~r/Failed to parse variant config JSON of experiment "sb_rejected" at byte \d+/)
+             ),
+             inspect(messages)
+
+      assert Enum.any?(messages, &(&1 =~ "Failed to refresh context")), inspect(messages)
+      refute Enum.any?(messages, &(&1 =~ "secret-variant-marker")), inspect(messages)
+      assert_received {:context_event, :error, "Invalid context data" <> _}
+      assert Context.data(ctx).experiments == experiments
+    end
+
     test "malformed refresh data returns an error and keeps the context alive" do
       {:ok, ctx} =
         Context.start_link_async(sdk_config("unused"), context_config(),
@@ -682,6 +916,66 @@ defmodule ABSmartly.FailureSemanticsTest do
                2_000
     end
 
+    # A custom publisher that implements publish/8 is called through
+    # Context.publish/1 with the SDK timeout and the configured application
+    # version (before publish/7 and publish/6).
+    test "a custom publish/8 publisher receives the timeout and application version" do
+      defmodule VersionPublisher do
+        def publish(endpoint, _k, _a, _env, event_map, retries, timeout, version) do
+          send(
+            String.to_existing_atom(endpoint),
+            {:publish8, event_map, retries, timeout, version}
+          )
+
+          :ok
+        end
+
+        def publish(_e, _k, _a, _env, _events, _r, _t), do: raise("publish/7 called")
+        def publish(_e, _k, _a, _env, _events, _r), do: raise("publish/6 called")
+      end
+
+      name = :"version_publisher_#{System.unique_integer([:positive])}"
+      Process.register(self(), name)
+
+      cfg = %{
+        sdk_config(Atom.to_string(name))
+        | publisher: VersionPublisher,
+          timeout: 100,
+          retries: 2,
+          application_version: 42
+      }
+
+      data = Types.ContextData.from_map(@context_data)
+      {:ok, ctx} = Context.start_link(cfg, data, context_config())
+      :ok = Context.track(ctx, "goal", %{})
+      assert :ok = Context.publish(ctx)
+      assert_receive {:publish8, %{"goals" => [%{"name" => "goal"}]}, 2, 100, 42}
+    end
+
+    # A publisher with publish/7 or publish/8 gets the SDK timeout, so its
+    # deadline is the HTTP-derived one; a publish/6-only publisher keeps the
+    # historical 5 s floor.
+    test "publish/7 and publish/8 publishers use the derived deadline, publish/6 the 5 s floor" do
+      defmodule Publisher6 do
+        def publish(_e, _k, _a, _env, _events, _r), do: :ok
+      end
+
+      defmodule Publisher7 do
+        def publish(_e, _k, _a, _env, _events, _r, _t), do: :ok
+      end
+
+      defmodule Publisher8 do
+        def publish(_e, _k, _a, _env, _events, _r, _t, _v), do: :ok
+      end
+
+      cfg = %{sdk_config("unused") | timeout: 50, retries: 0}
+      budget = &Context.shutdown_timeout(%{cfg | publisher: &1})
+
+      assert budget.(Publisher7) == budget.(Publisher8)
+      assert budget.(Publisher6) == 5_000 + 2_000
+      assert budget.(Publisher8) < budget.(Publisher6)
+    end
+
     @tag timeout: 20_000
     test "supervisor shutdown cancels a blocking trap_exit publisher within the child budget" do
       defmodule StuckPublisher do
@@ -828,8 +1122,9 @@ defmodule ABSmartly.FailureSemanticsTest do
     end
 
     test "variable_value stops exposing candidates after the winner" do
-      full = fn name, color ->
+      full = fn id, name, color ->
         exp_map(name, "session_id", %{
+          "id" => id,
           "fullOnVariant" => 1,
           "variants" => [%{"config" => nil}, %{"config" => Jason.encode!(%{"color" => color})}]
         })
@@ -845,7 +1140,7 @@ defmodule ABSmartly.FailureSemanticsTest do
       Process.register(self(), :var_pub)
 
       ctx =
-        ready_ctx([full.("e", "red"), full.("f", "blue")], nil, %{
+        ready_ctx([full.(1, "e", "red"), full.(2, "f", "blue")], nil, %{
           sdk_config("unused")
           | publisher: VarPublisher
         })

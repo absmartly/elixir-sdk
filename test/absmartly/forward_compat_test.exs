@@ -54,7 +54,8 @@ defmodule ABSmartly.ForwardCompatTest do
 
   # Goes through the same decoding as a fetched payload.
   defp start_context(payload, units \\ %{"session_id" => @session}) do
-    {:ok, data} = payload |> Jason.encode!() |> Jason.decode!() |> Context.safe_context_data()
+    {:ok, decoded} = payload |> Jason.encode!() |> ABSmartly.Switchback.Json.decode()
+    {:ok, data} = Context.safe_context_data(decoded)
 
     sdk_config = %Types.SDKConfig{
       endpoint: "https://test.absmartly.io/v1",
@@ -185,6 +186,152 @@ defmodule ABSmartly.ForwardCompatTest do
     assert Enum.map(data.holdouts, & &1.id) == [11, 12, 14, 15]
     assert Enum.find(data.holdouts, &(&1.id == 14)).split == []
     assert %{seed_hi: 0, seed_lo: 0, iteration: 0} = Enum.find(data.holdouts, &(&1.id == 15))
+
+    assert log.() == []
+  end
+
+  # A 400,000-hour period from 1978-05-15T08:00Z, as in the cross-SDK
+  # scenarios: now is in period 1 until 2069.
+  @start_at 263_980_800_000
+  @period_ms 1_440_000_000_000
+
+  defp switchback(id, name, extra) do
+    experiment(id, name, nil, %{
+      "unitType" => "store_id",
+      "randomizationType" => "switchback",
+      "switchbackClusters" => %{"store_id" => "city"},
+      "switchbackStartAt" => @start_at,
+      "switchbackPeriodMs" => @period_ms
+    })
+    |> Map.merge(extra)
+  end
+
+  # Only a switchback reads the switchback fields: another experiment keeps
+  # the randomizationType it was sent and leaves them nil, as in 1.0.0.
+  test "a unit experiment keeps its randomizationType and reads no switchback field" do
+    fields = %{
+      "switchbackClusters" => %{"store_id" => "city"},
+      "switchbackClusterValues" => ["a"],
+      "switchbackStartAt" => @start_at,
+      "switchbackPeriodMs" => @period_ms,
+      "switchbackDesignType" => "balanced_block",
+      "switchbackEstimand" => "global_average_treatment_effect"
+    }
+
+    for {type, expected} <- [{"unit", "unit"}, {"future", "future"}, {nil, nil}, {7, nil}] do
+      data =
+        ABSmartly.Types.ExperimentData.from_map(
+          experiment(1, "exp_unit", nil, Map.put(fields, "randomizationType", type))
+        )
+
+      assert data.randomization_type == expected, inspect(type)
+
+      assert Map.take(data, [
+               :switchback_clusters,
+               :switchback_cluster_values,
+               :switchback_start_at,
+               :switchback_period_ms,
+               :switchback_design_type,
+               :switchback_estimand
+             ])
+             |> Map.values()
+             |> Enum.all?(&is_nil/1),
+             inspect(type)
+    end
+  end
+
+  test "unknown and malformed switchback fields degrade only their own experiment, silently" do
+    future = %{
+      "futureSwitchback" => %{"periodMinutes" => 60, "clusters" => [1]},
+      "switchbackClusterUnitType" => "store_id",
+      "switchbackClusterCount" => 10,
+      "switchbackClusterAttribute" => "city",
+      "switchbackFutureScalar" => 1,
+      "switchbackFutureArray" => [%{"x" => 1}]
+    }
+
+    malformed = [
+      %{"switchbackClusters" => "city"},
+      %{"switchbackClusters" => 7},
+      %{"switchbackClusters" => ["city"]},
+      %{"switchbackClusters" => %{"store_id" => 1}},
+      %{"switchbackClusters" => %{"store_id" => %{"path" => "city"}}},
+      %{"switchbackClusterValues" => "city-a"},
+      %{"switchbackStartAt" => "0"},
+      %{"switchbackStartAt" => 0.5},
+      %{"switchbackPeriodMs" => [1]},
+      %{"randomizationType" => 1},
+      %{"switchbackDesignType" => %{}},
+      %{"switchbackEstimand" => 1},
+      %{
+        "switchbackBurnInDurationMs" => "1",
+        "switchbackBurnOutDurationMs" => [1],
+        "switchbackCarryoverDurationMs" => 0.5
+      }
+    ]
+
+    experiments =
+      [switchback(1, "sb_future", future), experiment(2, "exp_unit", nil, future)] ++
+        for {extra, i} <- Enum.with_index(malformed), do: switchback(10 + i, "sb_bad_#{i}", extra)
+
+    {log, ctx} =
+      log_events_of_self_and_context(fn ->
+        ctx =
+          start_context(%{"experiments" => experiments}, %{
+            "store_id" => @session,
+            "session_id" => @session
+          })
+
+        :ok = Context.set_attribute(ctx, "city", "city-a")
+        ctx
+      end)
+
+    assert Context.is_ready?(ctx)
+
+    seed = Bitwise.bor(Bitwise.bsl(55_006_150, 32), 47_189_152)
+    expected = ABSmartly.Switchback.Assigner.assign("city-a", 1, seed, 3)
+
+    assert Context.treatment(ctx, "sb_future") == expected
+    assert Context.treatment(ctx, "exp_unit") == normal_variant()
+
+    # A misread field is treated as missing: an ineligible control (variant
+    # 0, no exposure), or for `randomizationType` a unit experiment; never a
+    # crash or a guessed cluster. A misread design type only takes part in
+    # the epoch identity, so that experiment still serves the draw.
+    for i <- 0..(length(malformed) - 1), i not in [9, 10, 11, 12] do
+      assert Context.treatment(ctx, "sb_bad_#{i}") == 0, inspect(Enum.at(malformed, i))
+    end
+
+    assert Context.treatment(ctx, "sb_bad_9") ==
+             VariantAssigner.assign(
+               Utils.hash_unit(@session),
+               [0.34, 0.33, 0.33],
+               55_006_150,
+               47_189_152
+             )
+
+    assert Context.treatment(ctx, "sb_bad_10") == expected
+    # Analysis-only fields: a misread estimand or duration still serves.
+    assert Context.treatment(ctx, "sb_bad_11") == expected
+    assert Context.treatment(ctx, "sb_bad_12") == expected
+    experiments = Context.data(ctx).experiments
+    assert experiments |> Enum.at(12) |> Map.get(:switchback_design_type) == nil
+    assert experiments |> Enum.at(13) |> Map.get(:switchback_estimand) == nil
+
+    assert experiments
+           |> Enum.at(14)
+           |> Map.take([
+             :switchback_burn_in_duration_ms,
+             :switchback_burn_out_duration_ms,
+             :switchback_carryover_duration_ms
+           ]) == %{
+             switchback_burn_in_duration_ms: nil,
+             switchback_burn_out_duration_ms: nil,
+             switchback_carryover_duration_ms: nil
+           }
+
+    assert pending_exposures(ctx) |> Enum.map(& &1.name) ==
+             ["sb_future", "exp_unit", "sb_bad_9", "sb_bad_10", "sb_bad_11", "sb_bad_12"]
 
     assert log.() == []
   end

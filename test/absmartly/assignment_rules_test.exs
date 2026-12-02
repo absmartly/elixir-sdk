@@ -736,14 +736,57 @@ defmodule ABSmartly.AssignmentRulesTest do
       end
     end
 
-    test "an experiment without a unit type splits on session_id, like normal assignment" do
+    # The same without assignment rules: across many session ids, an
+    # experiment without a unit type is never randomized on session_id (1.0.0
+    # gave variants 0, 1 and 2 here). It is not assigned, gets control and is
+    # published with a null unit, as in the JavaScript SDK.
+    test "an experiment without a unit type and no rules is not randomized on session_id" do
+      data = %{Types.ExperimentData.from_map(experiment(nil)) | unit_type: nil}
+      endpoint = CapturePublisher.start()
+
+      sdk_config = %Types.SDKConfig{
+        endpoint: endpoint,
+        api_key: "test-api-key",
+        application: "website",
+        environment: "production",
+        publisher: CapturePublisher
+      }
+
+      for i <- 1..30 do
+        {:ok, ctx} =
+          Context.start_link(
+            sdk_config,
+            %Types.ContextData{experiments: [data]},
+            %Types.ContextConfig{units: %{"session_id" => "session-#{i}"}}
+          )
+
+        assert Context.peek(ctx, "exp_test_abc") == 0
+        assert Context.treatment(ctx, "exp_test_abc") == 0
+        :ok = Context.publish(ctx)
+      end
+
+      exposures = CapturePublisher.exposures(endpoint)
+      assert length(exposures) == 30
+
+      for exposure <- exposures do
+        assert %{"unit" => nil, "variant" => 0, "assigned" => false} = exposure
+      end
+    end
+
+    # As in the JavaScript SDK, an experiment without a unit type has no unit:
+    # a split rule cannot randomize it, so it resolves as a missing unit (the
+    # full-on variant, here control), even with a session_id, and its
+    # exposure's unit is null rather than "session_id".
+    test "an experiment without a unit type has no unit, even with a session_id" do
       data = %{
         Types.ExperimentData.from_map(experiment(rules([split("All", nil, "0/100/0")])))
         | unit_type: nil
       }
 
+      endpoint = CapturePublisher.start()
+
       sdk_config = %Types.SDKConfig{
-        endpoint: CapturePublisher.start(),
+        endpoint: endpoint,
         api_key: "test-api-key",
         application: "website",
         environment: "production",
@@ -761,12 +804,16 @@ defmodule ABSmartly.AssignmentRulesTest do
         ctx
       end
 
-      assert Context.peek(start.(%{"session_id" => @session}), "exp_test_abc") == 1
+      ctx = start.(%{"session_id" => @session})
+      assert Context.peek(ctx, "exp_test_abc") == 0
+      assert Context.treatment(ctx, "exp_test_abc") == 0
+      :ok = Context.publish(ctx)
+      assert [%{"name" => "exp_test_abc", "unit" => nil}] = CapturePublisher.exposures(endpoint)
 
       ctx = start.(%{"user_id" => "123"})
       assert Context.peek(ctx, "exp_test_abc") == 0
       :ok = Context.set_unit(ctx, "session_id", @session)
-      assert Context.peek(ctx, "exp_test_abc") == 1
+      assert Context.peek(ctx, "exp_test_abc") == 0
     end
 
     test "an assign rule's cached assignment is kept when the unit is set later" do

@@ -158,4 +158,20 @@ defmodule ABSmartly.Utils do
   def to_boolean(+0.0), do: false
   def to_boolean(""), do: false
   def to_boolean(_), do: true
+
+  # Diagnostics that describe a value without printing it: collector payloads
+  # and decode errors can carry configuration, which must not reach logs.
+
+  @doc false
+  def json_type(value) when is_binary(value), do: "a string"
+  def json_type(value) when is_boolean(value), do: "a boolean"
+  def json_type(value) when is_number(value), do: "a number"
+  def json_type(value) when is_list(value), do: "a list"
+  def json_type(nil), do: "null"
+  def json_type(value) when is_map(value), do: "an object"
+  def json_type(_value), do: "an unsupported value"
+
+  @doc false
+  def decode_position(%Jason.DecodeError{position: position}), do: position
+  def decode_position(_error), do: "?"
 end

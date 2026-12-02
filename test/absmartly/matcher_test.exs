@@ -45,6 +45,48 @@ defmodule ABSmartly.MatcherTest do
     end
   end
 
+  # `contains` matches as `in` does, haystack first, in audiences and in rule
+  # conditions: each row's expected result holds for both operators (a match
+  # selects the rule's variant, no match falls through).
+  test "contains matches as in does in audiences and rule conditions" do
+    attrs = [
+      %{"name" => "tags", "value" => ["beta", "pro"]},
+      %{"name" => "email", "value" => "ana@example.com"},
+      %{"name" => "flags", "value" => %{"beta" => true}}
+    ]
+
+    vars = Map.new(attrs, &{&1["name"], &1["value"]})
+
+    for {haystack, needle, matches} <- [
+          {"tags", "beta", true},
+          {"tags", "gamma", false},
+          {"email", "@example.com", true},
+          {"email", "@other.com", false},
+          {"flags", "beta", true},
+          {"flags", "alpha", false},
+          {"missing", "beta", false}
+        ],
+        op <- ["in", "contains"] do
+      condition = %{op => [%{"var" => haystack}, %{"value" => needle}]}
+
+      rule = %{
+        "name" => "r",
+        "type" => "assign",
+        "conditions" => condition,
+        "environments" => [],
+        "variant" => 1
+      }
+
+      label = "#{op}(#{haystack}, #{needle})"
+
+      assert Matcher.evaluate(%{"filter" => [condition]}, attrs) == matches, label
+
+      assert Matcher.evaluate_rules([rule], "production", vars) ==
+               if(matches, do: {:variant, 1}, else: nil),
+             label
+    end
+  end
+
   describe "parse_rules/1" do
     test "returns the rules list" do
       rules = [%{"type" => "assign", "variant" => 1}]

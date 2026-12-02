@@ -70,6 +70,85 @@ defmodule ABSmartly.HTTPIntegrationTest do
     {:ok, server: server}
   end
 
+  test "application_version_header/1 sends only a whole number of 1 to 18 digits" do
+    for {version, expected} <- [
+          {"1", "1"},
+          {"0", "0"},
+          {" 42 ", "42"},
+          {"007", "007"},
+          {String.duplicate("9", 18), String.duplicate("9", 18)},
+          {String.duplicate("9", 19), "0"},
+          {123_456_789_012_345_678, "123456789012345678"},
+          {1_234_567_890_123_456_789, "0"},
+          {-1, "0"},
+          {"-1", "0"},
+          {"+1", "0"},
+          {"1.2.3", "0"},
+          {"1.0", "0"},
+          {"", "0"},
+          {"١٢", "0"},
+          {1.0, "0"},
+          {nil, "0"},
+          {:v1, "0"}
+        ] do
+      assert ABSmartly.HTTP.Client.application_version_header(version) == expected,
+             inspect(version)
+    end
+  end
+
+  # As in the Java and JavaScript SDKs: the configured application version is
+  # sent on the context GET, a refresh GET and the publish PUT when it is a
+  # whole number of 1 to 18 digits; otherwise the header is "0".
+  test "the application_version option sets X-Application-Version", %{server: server} do
+    endpoint = "http://127.0.0.1:#{server.port}"
+
+    for {version, expected} <- [{"1234", "1234"}, {42, "42"}, {"1.2.3", "0"}, {nil, "0"}] do
+      {:ok, sdk} =
+        SDK.new(
+          endpoint: endpoint,
+          api_key: "test-api-key",
+          application: "website",
+          environment: "test",
+          retries: 0,
+          application_version: version
+        )
+
+      {:ok, ctx} = SDK.create_context(sdk, %{"session_id" => "u1"})
+      assert Context.treatment(ctx, "exp_test_ab") in 0..1
+      :ok = Context.refresh(ctx)
+      :ok = Context.publish(ctx)
+
+      requests = collect_requests(3, [])
+      assert Enum.map(requests, & &1.method) |> Enum.sort() == ["GET", "GET", "PUT"]
+
+      for request <- requests,
+          do: assert(header(request, "x-application-version") == expected, inspect(version))
+
+      GenServer.stop(ctx)
+    end
+  end
+
+  # A config built by hand as in 1.0.0 (a plain map without the new key)
+  # still creates a context and sends version 0.
+  test "a hand-built config without application_version still fetches", %{server: server} do
+    config =
+      %Types.SDKConfig{
+        endpoint: "http://127.0.0.1:#{server.port}",
+        api_key: "test-api-key",
+        application: "website",
+        environment: "test",
+        retries: 0
+      }
+      |> Map.from_struct()
+      |> Map.delete(:application_version)
+
+    {:ok, ctx} = SDK.create_context(%SDK{config: config}, %{"session_id" => "u1"})
+    assert Context.treatment(ctx, "exp_test_ab") in 0..1
+    [get] = collect_requests(1, [])
+    assert header(get, "x-application-version") == "0"
+    GenServer.stop(ctx)
+  end
+
   test "real HTTP client hits local server with the wire contract", %{server: server} do
     endpoint = "http://127.0.0.1:#{server.port}"
 
@@ -152,6 +231,52 @@ defmodule ABSmartly.HTTPIntegrationTest do
                     |> Jason.encode!()
 
   @units %{"session_id" => "e791e240fcd3df7d238cfc285f475e8152fcc0ec"}
+
+  # A switchback whose switchbackClusters lists user_id before session_id
+  # (not the alphabetical order a map would give). Both units read the same
+  # cluster value, so the first declared one, user_id, serves. Its 400,000-
+  # hour period from 1978-05-15T08:00Z keeps "now" in period 1 until 2069.
+  @switchback_get_body ~s({"experiments":[{"id":7,"name":"exp_sb","iteration":1,"unitType":"session_id",) <>
+                         ~s("seedHi":-5,"seedLo":-7,"split":[0.34,0.33,0.33],"trafficSeedHi":1,"trafficSeedLo":2,) <>
+                         ~s("trafficSplit":[0,1],"fullOnVariant":0,"applications":[{"name":"website"}],) <>
+                         ~s("variants":[{"name":"A","config":null},{"name":"B","config":null},{"name":"C","config":null}],) <>
+                         ~s("randomizationType":"switchback","switchbackClusters":{"user_id":"profile/city",) <>
+                         ~s("session_id":"city"},"switchbackStartAt":263980800000,"switchbackPeriodMs":1440000000000}]})
+
+  defp assert_switchback_served_in_declared_order(ctx) do
+    seed = Bitwise.bor(Bitwise.bsl(-5, 32), Bitwise.band(-7, 0xFFFFFFFF))
+    :ok = Context.set_attribute(ctx, "city", "Lisboa")
+    :ok = Context.set_attribute(ctx, "profile", %{"city" => "Lisboa"})
+
+    assert Context.treatment(ctx, "exp_sb") ==
+             ABSmartly.Switchback.Assigner.assign("Lisboa", 1, seed, 3)
+
+    assert [%{name: "exp_sb", unit: "user_id", eligible: true}] = :sys.get_state(ctx).exposures
+  end
+
+  @switchback_units %{"session_id" => "s-1", "user_id" => "u-1"}
+
+  @tag get_body: @switchback_get_body
+  test "create_context keeps the fetched switchbackClusters order", %{server: server} do
+    {:ok, ctx} = SDK.create_context(holdout_sdk(server), @switchback_units)
+    assert_switchback_served_in_declared_order(ctx)
+  end
+
+  @tag get_body: @switchback_get_body
+  test "create_context_async keeps the fetched switchbackClusters order", %{server: server} do
+    {:ok, ctx} = SDK.create_context_async(holdout_sdk(server), @switchback_units)
+    assert :ok = Context.wait_until_ready(ctx)
+    assert_switchback_served_in_declared_order(ctx)
+  end
+
+  @tag get_body: @switchback_get_body
+  test "refresh/1 keeps the fetched switchbackClusters order", %{server: server} do
+    {:ok, ctx} =
+      SDK.create_context_with(holdout_sdk(server), @switchback_units, %Types.ContextData{})
+
+    assert :ok = Context.refresh(ctx)
+    assert_switchback_served_in_declared_order(ctx)
+  end
 
   defp holdout_sdk(server) do
     SDK.new(

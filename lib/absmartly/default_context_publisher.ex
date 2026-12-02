@@ -26,4 +26,30 @@ defmodule ABSmartly.DefaultContextPublisher do
       timeout
     )
   end
+
+  @doc """
+  Like `publish/7` but also sends the configured application version (see
+  `ABSmartly.HTTP.Client.application_version_header/1`).
+  """
+  def publish(
+        endpoint,
+        api_key,
+        application,
+        environment,
+        event_map,
+        retries,
+        timeout,
+        application_version
+      ) do
+    HTTP.Client.publish_events(
+      endpoint,
+      api_key,
+      application,
+      environment,
+      event_map,
+      retries,
+      timeout,
+      application_version
+    )
+  end
 end

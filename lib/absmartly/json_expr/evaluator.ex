@@ -5,8 +5,9 @@ defmodule ABSmartly.JSONExpr.Evaluator do
   Mirrors the JavaScript SDK's `jsonexpr` (src/jsonexpr): the same operators,
   the same type conversions and the same `null` results. Supported operators:
   and, or, not, null, var, value, eq, gt, gte, lt, lte, in, match,
-  semver_eq, semver_gt, semver_gte, semver_lt, semver_lte, plus `contains`
-  (an alias of `in`, haystack first).
+  semver_eq, semver_gt, semver_gte, semver_lt, semver_lte, plus `contains`,
+  which is identical to `in`: the same `[haystack, needle]` operands, in that
+  order, and the same result in every case.
 
   - A list expression is an implicit `and`; a map expression is dispatched on
     its operator key; anything else evaluates to `nil`.
@@ -71,7 +72,7 @@ defmodule ABSmartly.JSONExpr.Evaluator do
         eval_binary(op, args, vars)
 
       _ ->
-        Logger.warning("Unknown operator in expression: #{inspect(op)}")
+        Logger.warning("Unknown operator in expression (#{ABSmartly.Utils.json_type(op)} key)")
         nil
     end
   end
@@ -188,10 +189,12 @@ defmodule ABSmartly.JSONExpr.Evaluator do
     end
   end
 
-  defp run_match(text, pattern) do
+  @doc false
+  # The match with a timeout (ms); `timeout_ms` is only overridden by tests.
+  def run_match(text, pattern, timeout_ms \\ @regex_timeout_ms) do
     if String.length(pattern) > @max_regex_length do
       Logger.warning(
-        "Regex pattern too long (#{String.length(pattern)}), rejecting: #{String.slice(pattern, 0, 100)}..."
+        "Regex pattern too long (#{String.length(pattern)} characters), rejecting it"
       )
 
       nil
@@ -200,24 +203,30 @@ defmodule ABSmartly.JSONExpr.Evaluator do
         {:ok, regex} ->
           task = Task.async(fn -> Regex.match?(regex, text) end)
 
-          case Task.yield(task, @regex_timeout_ms) || Task.shutdown(task) do
+          case Task.yield(task, timeout_ms) || Task.shutdown(task) do
             {:ok, result} ->
               result
 
             nil ->
               Logger.error(
-                "Regex timeout (#{@regex_timeout_ms}ms): pattern=#{pattern}, text=#{String.slice(text, 0, 100)}"
+                "Regex timeout (#{timeout_ms}ms) on a #{String.length(pattern)}-character pattern"
               )
 
               nil
           end
 
         {:error, reason} ->
-          Logger.error("Invalid regex pattern: #{pattern}, reason: #{inspect(reason)}")
+          Logger.error("Invalid regex pattern (#{regex_error(reason)})")
           nil
       end
     end
   end
+
+  # The compile error's description and position, without the pattern.
+  defp regex_error({description, position}) when is_integer(position),
+    do: "#{List.to_string(List.wrap(description))} at position #{position}"
+
+  defp regex_error(_reason), do: "unparseable"
 
   @doc """
   Compare two values the way the JavaScript SDK's `Evaluator.compare` does.

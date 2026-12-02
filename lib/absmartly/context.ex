@@ -5,6 +5,7 @@ defmodule ABSmartly.Context do
 
   alias ABSmartly.{
     AssignmentRules,
+    Switchback,
     Types,
     Utils,
     VariantAssigner,
@@ -63,7 +64,20 @@ defmodule ABSmartly.Context do
     override_snapshots: %{},
     # Names exposed only by a read while absent from the data: that
     # placeholder never stands in for a covered experiment's exposures.
-    placeholder_exposed: MapSet.new()
+    placeholder_exposed: MapSet.new(),
+    # Internal clock seam (`:clock` start option, a zero-arity function
+    # returning epoch ms); nil reads the system clock.
+    clock: nil,
+    # The switchback experiments of the installed data, by name:
+    # `%{sources: sources, identity: identity}` (see build_switchback_index/2).
+    # Empty when the payload has no switchbacks, so unit experiments pay
+    # nothing.
+    switchbacks: %{},
+    # Each switchback's resolved slots, by name, then by period index (or
+    # :pre for a resolution without a period): at most two period slots and
+    # one :pre slot per experiment, dropped when its identity changes.
+    switchback_slots: %{},
+    switchback_generation: 0
   ]
 
   def child_spec(opts) do
@@ -88,7 +102,7 @@ defmodule ABSmartly.Context do
     with {:ok, units} <- normalize_initial_units(context_config.units) do
       GenServer.start_link(
         __MODULE__,
-        {sdk_config, data, %{context_config | units: units}, data_fetcher}
+        {sdk_config, data, %{context_config | units: units}, data_fetcher, opts[:clock]}
       )
     end
   end
@@ -99,7 +113,7 @@ defmodule ABSmartly.Context do
     with {:ok, units} <- normalize_initial_units(context_config.units) do
       GenServer.start_link(
         __MODULE__,
-        {:async, sdk_config, %{context_config | units: units}, data_fetcher}
+        {:async, sdk_config, %{context_config | units: units}, data_fetcher, opts[:clock]}
       )
     end
   end
@@ -342,9 +356,13 @@ defmodule ABSmartly.Context do
   end
 
   def init({:async, sdk_config, context_config, data_fetcher}) do
+    init({:async, sdk_config, context_config, data_fetcher, nil})
+  end
+
+  def init({:async, sdk_config, context_config, data_fetcher, clock}) do
     # Trap exits so supervisor-driven shutdown runs terminate/2 (pending-event publish).
     Process.flag(:trap_exit, true)
-    state = initial_state(sdk_config, context_config, data_fetcher)
+    state = initial_state(sdk_config, context_config, data_fetcher, clock)
     {:ok, state, {:continue, :fetch_async}}
   end
 
@@ -354,14 +372,19 @@ defmodule ABSmartly.Context do
   end
 
   def init({sdk_config, data, context_config, data_fetcher}) do
+    init({sdk_config, data, context_config, data_fetcher, nil})
+  end
+
+  def init({sdk_config, data, context_config, data_fetcher, clock}) do
     Process.flag(:trap_exit, true)
-    state = initial_state(sdk_config, context_config, data_fetcher) |> mark_ready(data)
+    state = initial_state(sdk_config, context_config, data_fetcher, clock) |> mark_ready(data)
     Logger.info("Context initialized successfully")
     {:ok, state}
   end
 
-  defp initial_state(sdk_config, context_config, data_fetcher) do
+  defp initial_state(sdk_config, context_config, data_fetcher, clock) do
     %__MODULE__{
+      clock: clock,
       sdk_config: sdk_config,
       data: %Types.ContextData{experiments: []},
       ready: false,
@@ -370,7 +393,7 @@ defmodule ABSmartly.Context do
       finalized: false,
       finalizing: false,
       units: context_config.units,
-      attributes: config_attributes_to_list(context_config.attributes),
+      attributes: config_attributes_to_list(context_config.attributes, read_clock(clock)),
       overrides: context_config.overrides,
       custom_assignments: context_config.custom_assignments,
       assignments: %{},
@@ -454,9 +477,19 @@ defmodule ABSmartly.Context do
 
     experiment_holdouts = build_holdout_index(context_data)
 
+    {switchbacks, generation} =
+      build_switchback_index(
+        context_data.experiments,
+        state.switchbacks,
+        state.switchback_generation
+      )
+
     state = %{
       state
       | data: context_data,
+        switchbacks: switchbacks,
+        switchback_slots: retained_switchback_slots(state.switchback_slots, switchbacks),
+        switchback_generation: generation,
         ready: true,
         variable_index: var_index,
         experiment_index: exp_index,
@@ -585,7 +618,7 @@ defmodule ABSmartly.Context do
 
   def handle_call({:set_attribute, name, value}, _from, state) do
     name_str = to_string(name)
-    entry = %{name: name_str, value: value, set_at: now_millis()}
+    entry = %{name: name_str, value: value, set_at: now_millis(state)}
     state = %{state | attributes: state.attributes ++ [entry], attrs_seq: state.attrs_seq + 1}
     {:reply, :ok, state}
   end
@@ -596,7 +629,7 @@ defmodule ABSmartly.Context do
   end
 
   def handle_call({:set_attributes, attributes}, _from, state) do
-    set_at = now_millis()
+    set_at = now_millis(state)
 
     new_entries =
       Enum.map(attributes, fn {name, value} ->
@@ -791,11 +824,25 @@ defmodule ABSmartly.Context do
         {:reply, :ok, state}
 
       :ok ->
+        # As the JavaScript and Java SDKs do, a refresh that fails, to fetch
+        # or to install what it fetched, emits an error event and keeps the
+        # current data. The log names the step but never the reason: a
+        # rejected response's reason can carry its configuration values.
         case run_fetch(state) do
           {:ok, new_data} ->
-            handle_call({:refresh, new_data}, nil, state)
+            case apply_refresh(state, new_data) do
+              {:reply, {:error, reason}, state} ->
+                Logger.error("Failed to refresh context: the fetched context data is invalid")
+                emit_event(state, :error, reason)
+                {:reply, {:error, reason}, state}
+
+              ok ->
+                ok
+            end
 
           {:error, reason} ->
+            Logger.error("Failed to refresh context: the context fetch failed")
+            emit_event(state, :error, reason)
             {:reply, {:error, reason}, state}
         end
 
@@ -896,9 +943,56 @@ defmodule ABSmartly.Context do
     end
   end
 
+  # Crash reports and :sys.get_status/1 show only a summary: the state holds
+  # experiment configuration, units and attributes, which must not reach logs.
+  @impl true
+  def format_status(status) do
+    status
+    |> Map.update(:message, nil, &message_tag/1)
+    |> Map.update(:reason, nil, &crash_reason/1)
+    |> Map.update(:state, nil, fn
+      %__MODULE__{} = state ->
+        %{
+          ready: state.ready,
+          failed: state.failed,
+          finalized: state.finalized,
+          finalizing: state.finalizing,
+          experiments: length(state.data.experiments),
+          pending_exposures: state.exposure_count,
+          pending_goals: state.goal_count
+        }
+
+      other ->
+        other
+    end)
+  end
+
+  # The last message names its call (`{:set_attribute, ...}`), not its
+  # arguments, which can be attribute values or experiment data.
+  defp message_tag(message) when is_tuple(message) and tuple_size(message) > 0,
+    do: if(is_atom(elem(message, 0)), do: elem(message, 0), else: :tuple)
+
+  defp message_tag(message) when is_atom(message), do: message
+  defp message_tag(_message), do: :message
+
+  # OTP's report prints the crash reason, and an exception's message can hold
+  # the value that caused it: keep only the exception module.
+  defp crash_reason(%{__exception__: true} = exception),
+    do: %RuntimeError{message: inspect(exception.__struct__)}
+
+  defp crash_reason(reason) when is_atom(reason), do: reason
+  defp crash_reason({:shutdown, _}), do: :shutdown
+  # A raw Erlang error such as {{:case_clause, value}, stack}: keep its kind.
+  defp crash_reason({{kind, _}, stack}) when is_atom(kind) and is_list(stack), do: kind
+
+  defp crash_reason({%{__exception__: true} = exception, stack}) when is_list(stack),
+    do: crash_reason(exception)
+
+  defp crash_reason(_reason), do: :abnormal
+
   @impl true
   def terminate(reason, state) do
-    Logger.info("Context terminating: #{inspect(reason)}")
+    Logger.info("Context terminating: #{terminate_reason(reason)}")
 
     if state.exposures != [] or state.goals != [] do
       Logger.info("Context terminating with pending data, attempting final publish")
@@ -930,19 +1024,15 @@ defmodule ABSmartly.Context do
   defp validate_uid_or_error(_uid, unit_type),
     do: {:error, "Unit '#{unit_type}' must be a string or a number."}
 
-  defp config_attributes_to_list(nil), do: []
+  defp config_attributes_to_list(nil, _set_at), do: []
 
-  defp config_attributes_to_list(attrs) when is_map(attrs) do
-    set_at = now_millis()
-
+  defp config_attributes_to_list(attrs, set_at) when is_map(attrs) do
     Enum.map(attrs, fn {name, value} ->
       %{name: to_string(name), value: value, set_at: set_at}
     end)
   end
 
-  defp config_attributes_to_list(attrs) when is_list(attrs) do
-    set_at = now_millis()
-
+  defp config_attributes_to_list(attrs, set_at) when is_list(attrs) do
     Enum.flat_map(attrs, fn
       %{"name" => name, "value" => value} -> [%{name: name, value: value, set_at: set_at}]
       {name, value} -> [%{name: to_string(name), value: value, set_at: set_at}]
@@ -993,6 +1083,19 @@ defmodule ABSmartly.Context do
     end
   end
 
+  defp do_treatment_for_experiment(state, experiment_name, experiment, queue_exposure)
+       when is_map_key(state.switchbacks, experiment_name) do
+    now = now_millis(state)
+    {slot, period, state} = switchback_assign(state, experiment, now)
+
+    state =
+      if queue_exposure,
+        do: expose_switchback(state, experiment, period, now),
+        else: state
+
+    {slot.assignment.variant, state}
+  end
+
   defp do_treatment_for_experiment(state, experiment_name, experiment, queue_exposure) do
     {assignment, state} = get_or_assign(state, experiment)
 
@@ -1025,7 +1128,7 @@ defmodule ABSmartly.Context do
       state =
         if assignment.suppressed and not assignment.overridden and not assignment.rule_override,
           do: state,
-          else: enqueue_exposure(state, create_exposure(experiment, assignment))
+          else: enqueue_exposure(state, create_exposure(state, experiment, assignment))
 
       state
       |> mark_holdout_exposed(experiment_name, assignment)
@@ -1064,7 +1167,7 @@ defmodule ABSmartly.Context do
           name: experiment_name,
           unit: nil,
           variant: override || 0,
-          exposed_at: now_millis(),
+          exposed_at: now_millis(state),
           assigned: false,
           eligible: true,
           overridden: override != nil,
@@ -1125,19 +1228,26 @@ defmodule ABSmartly.Context do
   # exposed. On an exposing read every candidate checked, the winner included,
   # first fires the holdouts covering it, as in Java, so a covered winner's
   # holdout exposures come before its own. A peek exposes nothing.
+  #
+  # Switchback candidates are served for their period, all at one clock
+  # reading per lookup; without switchbacks the clock is not read.
   defp do_variable_value(state, key, default_value, queue_exposure) do
+    now = if map_size(state.switchbacks) == 0, do: nil, else: now_millis(state)
+
     {winner, state} =
-      variable_winner(state, Map.get(state.variable_index, key, []), queue_exposure)
+      variable_winner(state, Map.get(state.variable_index, key, []), queue_exposure, now)
 
     case winner do
       nil ->
         {default_value, state}
 
-      {exp, assignment} ->
+      {exp, assignment, period} ->
         state =
-          if queue_exposure,
-            do: expose(state, exp.name, exp, assignment),
-            else: state
+          cond do
+            not queue_exposure -> state
+            period == :unit -> expose(state, exp.name, exp, assignment)
+            true -> expose_switchback(state, exp, period, now)
+          end
 
         case variant_config(exp, assignment) do
           %{^key => value} -> {value, state}
@@ -1146,11 +1256,18 @@ defmodule ABSmartly.Context do
     end
   end
 
-  defp variable_winner(state, experiments, queue_exposure) do
+  defp variable_winner(state, experiments, queue_exposure, now) do
     Enum.reduce_while(experiments, {nil, state}, fn exp, {fallback, acc} ->
-      {assignment, acc} = get_or_assign(acc, exp)
-
-      acc = mark_variable_unassigned(acc, exp, assignment)
+      # A switchback candidate is served for its period; holdouts never cover
+      # it, so it has no holdout arms and no missing-unit decision to mark.
+      {assignment, period, acc} =
+        if is_map_key(acc.switchbacks, exp.name) do
+          {%{assignment: assignment}, period, acc} = switchback_assign(acc, exp, now)
+          {assignment, period, acc}
+        else
+          {assignment, acc} = get_or_assign(acc, exp)
+          {assignment, :unit, mark_variable_unassigned(acc, exp, assignment)}
+        end
 
       acc =
         if queue_exposure,
@@ -1159,10 +1276,10 @@ defmodule ABSmartly.Context do
 
       cond do
         assignment.assigned || assignment.overridden || assignment.rule_override ->
-          {:halt, {{exp, assignment}, acc}}
+          {:halt, {{exp, assignment, period}, acc}}
 
         assignment.suppressed and fallback == nil ->
-          {:cont, {{exp, assignment}, acc}}
+          {:cont, {{exp, assignment, period}, acc}}
 
         true ->
           {:cont, {fallback, acc}}
@@ -1205,30 +1322,37 @@ defmodule ABSmartly.Context do
   defp variant_config(experiment, assignment) do
     case Enum.at(experiment.variants, assignment.variant) do
       nil -> nil
-      variant_data -> parse_variant_config(variant_data["config"])
+      variant_data -> parse_variant_config(variant_data["config"], experiment.name)
     end
   end
 
-  defp parse_variant_config(nil), do: nil
-  defp parse_variant_config(config) when is_map(config), do: config
+  # Diagnostics name the experiment (an identifier), never the config value.
+  defp parse_variant_config(nil, _experiment_name), do: nil
+  defp parse_variant_config(config, _experiment_name) when is_map(config), do: config
 
-  defp parse_variant_config(config) when is_binary(config) do
+  defp parse_variant_config(config, experiment_name) when is_binary(config) do
     case Jason.decode(config) do
       {:ok, decoded} when is_map(decoded) ->
         decoded
 
-      {:ok, decoded} ->
-        Logger.warning("Variant config decoded but not a map: #{inspect(decoded)}")
+      {:ok, _decoded} ->
+        Logger.warning(
+          "Variant config of experiment #{inspect(experiment_name)} is valid JSON but not an object; ignoring it"
+        )
+
         nil
 
       {:error, error} ->
-        Logger.error("Failed to parse variant config JSON: #{inspect(error)}, config: #{config}")
+        Logger.error(
+          "Failed to parse variant config JSON of experiment #{inspect(experiment_name)} " <>
+            "at byte #{ABSmartly.Utils.decode_position(error)}"
+        )
 
         nil
     end
   end
 
-  defp parse_variant_config(_), do: nil
+  defp parse_variant_config(_config, _experiment_name), do: nil
 
   defp find_custom_field(state, experiment_name, field_name) do
     experiment = Map.get(state.experiment_index, experiment_name)
@@ -1239,7 +1363,7 @@ defmodule ABSmartly.Context do
 
   defp do_custom_field_value(state, experiment_name, field_name) do
     if field = find_custom_field(state, experiment_name, field_name) do
-      parse_custom_field(field["value"], field["type"])
+      parse_custom_field(field["value"], field["type"], {experiment_name, field_name})
     end
   end
 
@@ -1260,31 +1384,34 @@ defmodule ABSmartly.Context do
     if field = find_custom_field(state, experiment_name, field_name), do: field["type"]
   end
 
-  defp parse_custom_field(value, "string"), do: value
-  defp parse_custom_field(value, "text"), do: value
-  defp parse_custom_field(value, "number"), do: Utils.to_number(value)
-  defp parse_custom_field(value, "boolean"), do: value == "true" or value == true
+  defp parse_custom_field(value, "string", _where), do: value
+  defp parse_custom_field(value, "text", _where), do: value
+  defp parse_custom_field(value, "number", _where), do: Utils.to_number(value)
+  defp parse_custom_field(value, "boolean", _where), do: value == "true" or value == true
 
-  defp parse_custom_field(value, "json") when not is_binary(value), do: nil
+  defp parse_custom_field(value, "json", _where) when not is_binary(value), do: nil
 
-  defp parse_custom_field(value, "json") do
+  defp parse_custom_field(value, "json", {experiment_name, field_name}) do
     case Jason.decode(value) do
       {:ok, decoded} ->
         decoded
 
       {:error, error} ->
-        Logger.error("Failed to parse custom field JSON: #{inspect(error)}, value: #{value}")
+        Logger.error(
+          "Failed to parse custom field #{inspect(field_name)} of experiment #{inspect(experiment_name)} " <>
+            "as JSON at byte #{ABSmartly.Utils.decode_position(error)}"
+        )
 
         nil
     end
   end
 
-  defp parse_custom_field(value, _type), do: value
+  defp parse_custom_field(value, _type, _where), do: value
 
   defp do_track(state, goal_name, properties) do
     goal = %Types.Goal{
       name: goal_name,
-      achieved_at: now_millis(),
+      achieved_at: now_millis(state),
       properties: properties
     }
 
@@ -1323,7 +1450,7 @@ defmodule ABSmartly.Context do
           {:ok, %{state | exposures: [], goals: [], exposure_count: 0, goal_count: 0}}
 
         {:error, reason} ->
-          Logger.error("Failed to publish events, keeping them queued: #{inspect(reason)}")
+          Logger.error("Failed to publish events, keeping them queued")
           emit_event(state, :error, reason)
           {{:error, reason}, state}
       end
@@ -1356,24 +1483,47 @@ defmodule ABSmartly.Context do
     Code.ensure_loaded(publisher)
     derived = publish_deadline(sdk_config)
 
-    if function_exported?(publisher, :publish, 7), do: derived, else: max(derived, 5_000)
+    if function_exported?(publisher, :publish, 7) or function_exported?(publisher, :publish, 8),
+      do: derived,
+      else: max(derived, 5_000)
   end
 
   defp call_publisher(publisher, c, event_map) do
     Code.ensure_loaded(publisher)
 
-    if function_exported?(publisher, :publish, 7) do
-      publisher.publish(
-        c.endpoint,
-        c.api_key,
-        c.application,
-        c.environment,
-        event_map,
-        c.retries,
-        c.timeout
-      )
-    else
-      publisher.publish(c.endpoint, c.api_key, c.application, c.environment, event_map, c.retries)
+    cond do
+      function_exported?(publisher, :publish, 8) ->
+        publisher.publish(
+          c.endpoint,
+          c.api_key,
+          c.application,
+          c.environment,
+          event_map,
+          c.retries,
+          c.timeout,
+          Map.get(c, :application_version)
+        )
+
+      function_exported?(publisher, :publish, 7) ->
+        publisher.publish(
+          c.endpoint,
+          c.api_key,
+          c.application,
+          c.environment,
+          event_map,
+          c.retries,
+          c.timeout
+        )
+
+      true ->
+        publisher.publish(
+          c.endpoint,
+          c.api_key,
+          c.application,
+          c.environment,
+          event_map,
+          c.retries
+        )
     end
   end
 
@@ -1389,7 +1539,8 @@ defmodule ABSmartly.Context do
         state.sdk_config.application,
         state.sdk_config.environment,
         state.sdk_config.retries,
-        state.sdk_config.timeout
+        state.sdk_config.timeout,
+        Map.get(state.sdk_config, :application_version)
       )
     end
   rescue
@@ -1495,8 +1646,8 @@ defmodule ABSmartly.Context do
         :ok ->
           Logger.info("Successfully published pending data on terminate")
 
-        {:error, reason} ->
-          Logger.error("Failed to publish on terminate: #{inspect(reason)}")
+        {:error, _reason} ->
+          Logger.error("Failed to publish on terminate")
       end
     end
   end
@@ -1517,7 +1668,7 @@ defmodule ABSmartly.Context do
 
     publish_event = %Types.PublishEvent{
       hashed: true,
-      published_at: now_millis(),
+      published_at: now_millis(state),
       units: hashed_units,
       exposures: Enum.reverse(state.exposures),
       goals: Enum.reverse(state.goals),
@@ -1545,6 +1696,13 @@ defmodule ABSmartly.Context do
 
     experiment_holdouts = build_holdout_index(context_data)
 
+    {switchbacks, generation} =
+      build_switchback_index(
+        context_data.experiments,
+        state.switchbacks,
+        state.switchback_generation
+      )
+
     state = %{
       state
       | data: context_data,
@@ -1554,7 +1712,13 @@ defmodule ABSmartly.Context do
         audience_cache: aud_cache,
         rules_cache: rules_cache,
         exposed_experiments: exposed_experiments,
-        experiment_holdouts: experiment_holdouts
+        experiment_holdouts: experiment_holdouts,
+        switchbacks: switchbacks,
+        # Slots of experiments that are no longer switchbacks are released;
+        # a switchback that returns gets a new generation, so none of them
+        # could be served again.
+        switchback_slots: retained_switchback_slots(state.switchback_slots, switchbacks),
+        switchback_generation: generation
     }
 
     state = prune_holdout_exposed(state)
@@ -1928,7 +2092,7 @@ defmodule ABSmartly.Context do
             name: name,
             unit: arm.unit_type,
             variant: arm.variant,
-            exposed_at: now_millis(),
+            exposed_at: now_millis(state),
             assigned: true,
             eligible: true,
             overridden: false,
@@ -1979,13 +2143,22 @@ defmodule ABSmartly.Context do
   # Without parsed rules there is nothing to resolve, so the evaluation map is
   # not needed.
   defp resolve_rule(state, experiment, pinned_missing) do
+    if is_map_key(state.rules_cache, experiment.name) do
+      uid = if pinned_missing, do: nil, else: Map.get(state.units, unit_type(experiment))
+      cached_rule(state, experiment, uid)
+    else
+      {nil, false}
+    end
+  end
+
+  # The experiment's parsed rules resolved for `uid`, the unit a split rule
+  # randomizes over; {nil, false} without rules.
+  defp cached_rule(state, experiment, uid) do
     case Map.get(state.rules_cache, experiment.name) do
       nil ->
         {nil, false}
 
       rules ->
-        uid = if pinned_missing, do: nil, else: Map.get(state.units, unit_type(experiment))
-
         AssignmentRules.resolve(
           rules,
           experiment,
@@ -1996,7 +2169,9 @@ defmodule ABSmartly.Context do
     end
   end
 
-  defp unit_type(experiment), do: experiment.unit_type || "session_id"
+  # An experiment without a unit type has no unit, as in the JavaScript SDK:
+  # it is never randomized and its exposure's unit is null.
+  defp unit_type(experiment), do: experiment.unit_type
 
   defp rules_environment(state) do
     case Map.get(state.sdk_config, :environment) do
@@ -2012,6 +2187,8 @@ defmodule ABSmartly.Context do
   defp invalidate_rules_missing_unit(state, []), do: state
 
   defp invalidate_rules_missing_unit(state, added_unit_types) do
+    state = drop_absent_switchback_slots(state)
+
     {dropped, assignments} =
       Map.split_with(state.assignments, fn {name, assignment} ->
         missing_unit_resolves?(state, name, assignment, added_unit_types)
@@ -2168,35 +2345,51 @@ defmodule ABSmartly.Context do
     end
   end
 
-  defp parse_audience(nil), do: nil
-  defp parse_audience(""), do: nil
-  defp parse_audience("null"), do: nil
-  defp parse_audience("{}"), do: %{}
+  # Only called with a set audience (build_indexes/1 skips nil and "").
+  defp parse_audience("null", _experiment_name), do: nil
+  defp parse_audience("{}", _experiment_name), do: %{}
 
-  defp parse_audience(audience) when is_binary(audience) do
+  defp parse_audience(audience, experiment_name) when is_binary(audience) do
     case Jason.decode(audience) do
       {:ok, decoded} ->
         decoded
 
       {:error, error} ->
-        Logger.error("Failed to parse audience JSON: #{inspect(error)}, audience: #{audience}")
+        Logger.error(
+          "Failed to parse audience JSON of experiment #{inspect(experiment_name)} " <>
+            "at byte #{ABSmartly.Utils.decode_position(error)}"
+        )
 
         %{"invalid" => true}
     end
   end
 
-  defp parse_audience(audience) when is_map(audience), do: audience
-  defp parse_audience(_), do: nil
+  defp parse_audience(audience, _experiment_name) when is_map(audience), do: audience
+  defp parse_audience(_audience, _experiment_name), do: nil
 
-  defp create_exposure(experiment, assignment) do
-    unit_type = unit_type(experiment)
+  # A normal or shutdown reason as is; a crash by its kind only, since an
+  # exception or exit reason can carry the data that caused it.
+  defp terminate_reason(reason) when reason in [:normal, :shutdown], do: inspect(reason)
+  defp terminate_reason({:shutdown, _}), do: ":shutdown"
 
+  defp terminate_reason({%{__exception__: true} = exception, _stack}),
+    do: inspect(exception.__struct__)
+
+  defp terminate_reason(reason) when is_atom(reason), do: inspect(reason)
+  defp terminate_reason(_reason), do: "abnormal exit"
+
+  # A unit experiment is exposed under its unit type, now; a switchback under
+  # its serving unit, at the clock reading that chose its period.
+  defp create_exposure(state, experiment, assignment),
+    do: create_exposure(experiment, assignment, unit_type(experiment), now_millis(state))
+
+  defp create_exposure(experiment, assignment, unit_type, exposed_at) do
     %Types.Exposure{
       id: experiment.id,
       name: experiment.name,
       unit: unit_type,
       variant: assignment.variant,
-      exposed_at: now_millis(),
+      exposed_at: exposed_at,
       assigned: assignment.assigned,
       eligible: assignment.eligible,
       overridden: assignment.overridden,
@@ -2220,7 +2413,7 @@ defmodule ABSmartly.Context do
             cache
 
           audience ->
-            parsed = parse_audience(audience)
+            parsed = parse_audience(audience, experiment.name)
             if parsed, do: Map.put(cache, experiment.name, parsed), else: cache
         end
       end)
@@ -2229,7 +2422,7 @@ defmodule ABSmartly.Context do
       Enum.reduce(experiments, %{}, fn experiment, index ->
         keys_in_experiment =
           Enum.reduce(experiment.variants || [], MapSet.new(), fn variant, keys ->
-            config = parse_variant_config(variant["config"]) || %{}
+            config = parse_variant_config(variant["config"], experiment.name) || %{}
             Enum.reduce(Map.keys(config), keys, &MapSet.put(&2, &1))
           end)
 
@@ -2296,6 +2489,7 @@ defmodule ABSmartly.Context do
           do: {holdout.id, holdout}
 
     for %{holdout_ids: [_ | _] = ids} = experiment <- experiments,
+        not switchback?(experiment),
         covering =
           ids
           |> Enum.uniq()
@@ -2372,6 +2566,7 @@ defmodule ABSmartly.Context do
         old_exp.full_on_variant != new_exp.full_on_variant -> true
         old_exp.traffic_split != new_exp.traffic_split -> true
         old_exp.unit_type != new_exp.unit_type -> true
+        switchback?(old_exp) != switchback?(new_exp) -> true
         true -> false
       end
     end)
@@ -2419,7 +2614,9 @@ defmodule ABSmartly.Context do
         experiment_index: %{},
         audience_cache: %{},
         rules_cache: %{},
-        experiment_holdouts: %{}
+        experiment_holdouts: %{},
+        switchbacks: %{},
+        switchback_slots: %{}
     }
 
     emit_event(state, :error, reason)
@@ -2435,27 +2632,444 @@ defmodule ABSmartly.Context do
     if state.event_handler do
       # Deliver synchronously so events are observable immediately after the
       # operation that produced them returns (e.g. track() -> goal event).
+      # A crashing handler is logged without its data, the exception message
+      # or stack-frame arguments: any of them can hold the event data, such
+      # as a rejected collector response in an :error reason.
       try do
         state.event_handler.(event_type, data)
       rescue
         exception ->
           Logger.error("""
           Event handler crashed for event #{event_type}
-          Exception: #{Exception.format(:error, exception, __STACKTRACE__)}
+          Exception: #{inspect(exception.__struct__)}
+          #{redacted_stacktrace(__STACKTRACE__)}
           Data: <redacted>
           """)
       catch
-        kind, reason ->
-          Logger.error(
-            "Event handler for #{event_type} exited with #{inspect(kind)}: #{inspect(reason)}"
-          )
+        kind, _reason ->
+          Logger.error("Event handler for #{event_type} exited with #{inspect(kind)}")
       end
     end
 
     :ok
   end
 
-  defp now_millis do
-    System.system_time(:millisecond)
+  # Each frame as module.function/arity and location, never its arguments.
+  defp redacted_stacktrace(stacktrace) do
+    Enum.map_join(stacktrace, "\n", fn
+      {module, function, args, location} ->
+        arity = if is_list(args), do: length(args), else: args
+
+        String.trim_trailing(
+          "    #{Exception.format_mfa(module, function, arity)} #{format_location(location)}"
+        )
+
+      {fun, args, location} ->
+        arity = if is_list(args), do: length(args), else: args
+        String.trim_trailing("    #{inspect(fun)}/#{arity} #{format_location(location)}")
+    end)
   end
+
+  defp format_location(location) do
+    case {location[:file], location[:line]} do
+      {nil, _} -> ""
+      {file, nil} -> "(#{file})"
+      {file, line} -> "(#{file}:#{line})"
+    end
+  end
+
+  # --- switchbacks ------------------------------------------------------------
+  #
+  # A port of the Java SDK's switchback serving (java-sdk#15, SWITCHBACK.md).
+  # A switchback experiment is never assigned through `get_or_assign/2`: it
+  # is resolved per period slot by `switchback_assign/3` and exposed once per
+  # slot by `expose_switchback/4`.
+
+  @switchback_anchor_alignment_ms 3_600_000
+  @switchback_max_anchor_ms 253_402_300_800_000
+  @switchback_retained_periods 2
+
+  defp switchback?(%{randomization_type: "switchback"}), do: true
+  defp switchback?(_experiment), do: false
+
+  # The switchbacks of the installed data, by name. Each keeps the previous
+  # generation while its identity is unchanged, and gets a fresh one
+  # otherwise; slots resolved under another generation are dropped on the
+  # experiment's next resolution. An identity ends when the experiment is
+  # removed or becomes a unit experiment, so returning to an identical
+  # definition later starts a new generation too.
+  defp build_switchback_index(experiments, previous, generation) do
+    for %{randomization_type: "switchback"} = experiment <- experiments,
+        reduce: {%{}, generation} do
+      {index, generation} ->
+        # An allow-list that is not a list makes the configuration
+        # unreadable, like an unreadable cluster map.
+        sources =
+          case experiment.switchback_clusters do
+            %Jason.OrderedObject{values: values}
+            when is_list(experiment.switchback_cluster_values) or
+                   is_nil(experiment.switchback_cluster_values) ->
+              Switchback.Serving.sources(values)
+
+            _ ->
+              nil
+          end
+
+        info = %{sources: sources, identity: switchback_identity(experiment, sources)}
+
+        {info, generation} =
+          case Map.get(previous, experiment.name) do
+            %{identity: identity, generation: kept} when identity == info.identity ->
+              {Map.put(info, :generation, kept), generation}
+
+            _ ->
+              {Map.put(info, :generation, generation + 1), generation + 1}
+          end
+
+        {Map.put(index, experiment.name, info), generation}
+    end
+  end
+
+  defp retained_switchback_slots(slots, _switchbacks) when map_size(slots) == 0, do: slots
+  defp retained_switchback_slots(slots, switchbacks), do: Map.take(slots, Map.keys(switchbacks))
+
+  # Everything that maps periods or clusters to variants: id, iteration, the
+  # ordered cluster map, the allow-list, the anchor, the period and the
+  # design, plus unitType on the legacy path (it is the legacy unit). Seed,
+  # split, burn, carryover and estimand are not identity.
+  defp switchback_identity(experiment, sources) do
+    clusters =
+      case experiment.switchback_clusters do
+        %Jason.OrderedObject{values: values} -> values
+        _ -> nil
+      end
+
+    {experiment.id, experiment.iteration, clusters, experiment.switchback_cluster_values,
+     experiment.switchback_start_at, experiment.switchback_period_ms,
+     experiment.switchback_design_type, if(sources == nil, do: {:legacy, experiment.unit_type})}
+  end
+
+  # Whether the Collector's Registry can serve the schedule: an hour-aligned
+  # anchor in [0, 10000-01-01), a positive period and at least two arms. It
+  # only replaces the draw: rules, audience and full-on still apply.
+  defp switchback_servable?(%{switchback_start_at: start, switchback_period_ms: period} = exp)
+       when is_integer(start) and is_integer(period) do
+    start >= 0 and start < @switchback_max_anchor_ms and
+      rem(start, @switchback_anchor_alignment_ms) == 0 and period > 0 and
+      length(exp.split) >= 2
+  end
+
+  defp switchback_servable?(_experiment), do: false
+
+  # periodIndex = floorDiv(now - switchbackStartAt, switchbackPeriodMs), or
+  # :pre before the anchor, for an unservable schedule and on the legacy path.
+  defp switchback_period(experiment, %{sources: sources}, now) do
+    if sources != nil and switchback_servable?(experiment) and
+         now >= experiment.switchback_start_at do
+      Integer.floor_div(now - experiment.switchback_start_at, experiment.switchback_period_ms)
+    else
+      :pre
+    end
+  end
+
+  defp switchback_seed(%{seed_hi: seed_hi, seed_lo: seed_lo}) do
+    import Bitwise
+    bor(seed_hi <<< 32, band(seed_lo, 0xFFFFFFFF))
+  end
+
+  # The slot of `experiment` for the period `now` falls in, resolved now if
+  # it is missing or out of date. Returns `{slot, period, state}`.
+  defp switchback_assign(state, experiment, now) do
+    name = experiment.name
+    info = Map.fetch!(state.switchbacks, name)
+    period = switchback_period(experiment, info, now)
+
+    epoch =
+      case Map.get(state.switchback_slots, name) do
+        %{generation: generation} = epoch when generation == info.generation -> epoch
+        _ -> %{generation: info.generation, slots: %{}}
+      end
+
+    cached = Map.get(epoch.slots, period)
+    override = Map.get(state.overrides, name)
+    custom = Map.get(state.custom_assignments, name)
+    state = cache_evaluation_vars(state, experiment)
+
+    case cached && switchback_slot_current(state, experiment, cached, override, custom) do
+      :current ->
+        if cached.rule_key == experiment.assignment_rules and cached.attrs_seq == state.attrs_seq do
+          {cached, period, state}
+        else
+          slot = %{cached | rule_key: experiment.assignment_rules, attrs_seq: state.attrs_seq}
+          epoch = %{epoch | slots: Map.put(epoch.slots, period, slot)}
+          {slot, period, put_switchback_epoch(state, name, epoch)}
+        end
+
+      _stale ->
+        slot =
+          resolve_switchback(state, experiment, info, cached, {override, custom}, period, now)
+
+        epoch = retain_switchback_slot(epoch, period, slot)
+        {slot, period, put_switchback_epoch(state, name, epoch)}
+    end
+  end
+
+  defp put_switchback_epoch(state, name, epoch),
+    do: %{state | switchback_slots: Map.put(state.switchback_slots, name, epoch)}
+
+  # Keeps at most #{@switchback_retained_periods} period slots, evicting the
+  # lowest index other than the one just installed; :pre is kept apart.
+  defp retain_switchback_slot(epoch, :pre, slot),
+    do: %{epoch | slots: Map.put(epoch.slots, :pre, slot)}
+
+  defp retain_switchback_slot(epoch, period, slot) do
+    slots = Map.put(epoch.slots, period, slot)
+
+    periods =
+      slots
+      |> Map.keys()
+      |> Enum.filter(&is_integer/1)
+      |> Enum.reject(&(&1 == period))
+      |> Enum.sort()
+
+    evict = Enum.take(periods, max(length(periods) + 1 - @switchback_retained_periods, 0))
+    %{epoch | slots: Map.drop(slots, evict)}
+  end
+
+  defp switchback_slot_current(state, experiment, slot, override, custom) do
+    a = slot.assignment
+
+    cond do
+      override != nil ->
+        if a.overridden and a.variant == override, do: :current, else: nil
+
+      a.overridden ->
+        nil
+
+      a.full_on_variant != experiment.full_on_variant or
+          a.traffic_split != experiment.traffic_split ->
+        nil
+
+      not a.rule_override and slot.custom != custom ->
+        nil
+
+      # An ineligible or absent slot never consulted its rules or audience.
+      elem(slot.serving, 0) != :eligible ->
+        :current
+
+      slot.rule_key == experiment.assignment_rules and slot.attrs_seq >= state.attrs_seq ->
+        :current
+
+      true ->
+        cond do
+          switchback_rule(state, experiment, slot.serving) != a.rule_variant -> :stale
+          a.rule_override -> :current
+          switchback_audience_mismatch(state, experiment) != a.audience_mismatch -> :stale
+          true -> :current
+        end
+    end
+  end
+
+  # The Collector's switchback branch (R33): the serving resolution decides
+  # whether the experiment applies and under which unit; for an eligible
+  # cluster the order is assignment rules (a split randomizes the serving
+  # unit), strict audience, full-on, the anchor and schedule, traffic (the
+  # serving unit's hash), custom assignment, then the draw over the raw
+  # cluster key. Holdouts never apply to a switchback.
+  defp resolve_switchback(state, experiment, info, cached, {override, custom}, period, now) do
+    # Within one slot the serving unit and cluster key are read once, unless
+    # no linked unit was set then.
+    serving =
+      case cached do
+        %{serving: {status, _, _} = serving} when status != :absent -> serving
+        _ -> switchback_serving(state, experiment, info, now)
+      end
+
+    {status, unit_type, key} = serving
+
+    base = %{
+      base_assignment(experiment)
+      | rule_key: experiment.assignment_rules,
+        audience_match_seq: state.attrs_seq
+    }
+
+    unit_type = unit_type || switchback_fallback_unit_type(experiment, info)
+
+    {assignment, silent} =
+      cond do
+        override != nil ->
+          {%{base | variant: override, overridden: true}, false}
+
+        status == :absent ->
+          {%{base | eligible: false}, true}
+
+        status == :ineligible ->
+          {%{base | eligible: false, assigned: true}, true}
+
+        rule_variant = switchback_rule(state, experiment, serving) ->
+          {%{base | variant: rule_variant, rule_variant: rule_variant, rule_override: true},
+           false}
+
+        true ->
+          mismatch = switchback_audience_mismatch(state, experiment)
+          base = %{base | audience_mismatch: mismatch, assigned: true}
+
+          cond do
+            mismatch and experiment.audience_strict == true ->
+              {%{base | assigned: false}, false}
+
+            full_on?(experiment) ->
+              {%{base | variant: experiment.full_on_variant, full_on: true}, false}
+
+            period == :pre ->
+              {%{base | eligible: false}, true}
+
+            not traffic_eligible?(Utils.hash_unit(Map.fetch!(state.units, unit_type)), experiment) ->
+              {%{base | eligible: false}, false}
+
+            custom != nil ->
+              {%{base | variant: custom, custom: true}, false}
+
+            true ->
+              variant =
+                Switchback.Assigner.assign(
+                  key,
+                  period,
+                  switchback_seed(experiment),
+                  length(experiment.split)
+                )
+
+              {%{base | variant: variant}, false}
+          end
+      end
+
+    %{
+      assignment: assignment,
+      unit_type: unit_type,
+      serving: serving,
+      silent: silent,
+      exposed: false,
+      custom: custom,
+      rule_key: experiment.assignment_rules,
+      attrs_seq: state.attrs_seq
+    }
+  end
+
+  defp switchback_serving(state, experiment, %{sources: nil}, _now),
+    do: Switchback.Serving.legacy(experiment.unit_type, state.units)
+
+  defp switchback_serving(state, experiment, %{sources: sources}, now) do
+    Switchback.Serving.resolve(
+      sources,
+      experiment.switchback_cluster_values,
+      state.units,
+      fn path ->
+        case latest_attribute(state.attributes, Switchback.AttributePath.root_key(path), now) do
+          nil -> nil
+          attribute -> Switchback.AttributePath.resolve_attribute(path, attribute.value)
+        end
+      end
+    )
+  end
+
+  # The unit a switchback without a serving unit is recorded under (an
+  # override is still exposed): the first linked type of a readable cluster
+  # map, otherwise the declared unitType the legacy path reads.
+  defp switchback_fallback_unit_type(_experiment, %{sources: [{type, _} | _]}), do: type
+  defp switchback_fallback_unit_type(experiment, _info), do: experiment.unit_type
+
+  # The attribute the Collector records with an exposure at `now`: among the
+  # attributes set at or before `now` whose trimmed name matches, the latest
+  # setAt wins and a tie goes to the one set last.
+  defp latest_attribute(attributes, name, now) do
+    Enum.reduce(attributes, nil, fn attribute, selected ->
+      if attribute.set_at <= now and is_binary(attribute.name) and
+           java_trim(attribute.name) == name and
+           (selected == nil or attribute.set_at >= selected.set_at),
+         do: attribute,
+         else: selected
+    end)
+  end
+
+  # The variant of the first matching rule, randomizing a split over the
+  # serving unit; nil when no rule applies or the cluster is not eligible.
+  defp switchback_rule(state, experiment, {:eligible, unit_type, _key}) do
+    {variant, _missing_unit} = cached_rule(state, experiment, Map.get(state.units, unit_type))
+    variant
+  end
+
+  defp switchback_rule(_state, _experiment, _serving), do: nil
+
+  defp switchback_audience_mismatch(state, experiment),
+    do: audience_result(state, experiment) == false
+
+  # A switchback exposure is stamped with `now`, the clock reading that chose
+  # its period, and is recorded once per slot; a silent resolution records
+  # nothing.
+  defp expose_switchback(state, experiment, period, now) do
+    name = experiment.name
+    epoch = Map.fetch!(state.switchback_slots, name)
+    slot = Map.fetch!(epoch.slots, period)
+
+    if slot.exposed do
+      state
+    else
+      epoch = %{epoch | slots: Map.put(epoch.slots, period, %{slot | exposed: true})}
+      state = put_switchback_epoch(state, name, epoch)
+
+      if slot.silent,
+        do: state,
+        else:
+          enqueue_exposure(
+            state,
+            create_exposure(experiment, slot.assignment, slot.unit_type, now)
+          )
+    end
+  end
+
+  # A switchback resolved before any linked unit was set is resolved again
+  # once a unit is set. One that was not overridden never published
+  # anything, so it is dropped even if exposed.
+  defp drop_absent_switchback_slots(%{switchback_slots: slots} = state) when slots == %{},
+    do: state
+
+  defp drop_absent_switchback_slots(state) do
+    slots =
+      Map.new(state.switchback_slots, fn {name, epoch} ->
+        kept =
+          Map.reject(epoch.slots, fn {_period, slot} ->
+            elem(slot.serving, 0) == :absent and
+              not (slot.assignment.overridden and slot.exposed)
+          end)
+
+        {name, %{epoch | slots: kept}}
+      end)
+
+    %{state | switchback_slots: slots}
+  end
+
+  # Java's String.trim, as the Collector trims attribute names: code points
+  # up to U+0020 at either end, not Unicode whitespace.
+  defp java_trim(name), do: name |> trim_leading_controls() |> trim_trailing_controls()
+
+  defp trim_leading_controls(<<c, rest::binary>>) when c <= 0x20, do: trim_leading_controls(rest)
+  defp trim_leading_controls(name), do: name
+
+  # Bytes up to 0x20 are single-byte code points in UTF-8, so the name can
+  # be trimmed byte by byte without splitting a character.
+  defp trim_trailing_controls(name) do
+    size = byte_size(name)
+
+    if size > 0 and :binary.last(name) <= 0x20,
+      do: trim_trailing_controls(binary_part(name, 0, size - 1)),
+      else: name
+  end
+
+  # Matched on the state, so an exposure without a clock seam reads the
+  # system clock in one call, as 1.0.0 did.
+  defp now_millis(%{clock: nil}), do: System.system_time(:millisecond)
+  defp now_millis(%{clock: clock}), do: clock.()
+
+  defp read_clock(nil), do: System.system_time(:millisecond)
+  defp read_clock(clock), do: clock.()
 end

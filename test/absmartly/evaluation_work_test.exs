@@ -102,6 +102,19 @@ defmodule ABSmartly.EvaluationWorkTest do
     end
   end
 
+  # A rule-free experiment resolves no rule on its first read, as in 1.0.0.
+  test "a first read of a rule-free experiment resolves no rule" do
+    ctx = start_context(for(i <- 1..10, do: experiment("plain_#{i}")), [])
+    rule = {Context, :cached_rule, 3}
+
+    counts =
+      count_calls(ctx, [rule], fn ->
+        for i <- 1..10, do: Context.treatment(ctx, "plain_#{i}")
+      end)
+
+    assert counts == %{rule => 0}
+  end
+
   test "overridden covered reads reuse the installed holdout index" do
     experiment = experiment("covered") |> Map.put("holdoutIds", [11])
     holdout = %{"id" => 11, "name" => "h", "seedHi" => 0, "seedLo" => 0, "split" => [1.0, 0.0]}
@@ -379,5 +392,91 @@ defmodule ABSmartly.EvaluationWorkTest do
 
     assert counts == %{@audience => 0}
     assert Context.pending(ctx) == 1
+  end
+
+  # A variable read without switchbacks never serves a switchback slot, and a
+  # peek (which stamps no exposure) never reads the clock.
+  test "a variable read without switchbacks never takes the switchback path" do
+    experiments =
+      for i <- 1..10 do
+        experiment("plain_#{i}")
+        |> Map.put("variants", [
+          %{"name" => "A", "config" => ~s({"color":"red"})},
+          %{"name" => "B", "config" => ~s({"color":"blue"})}
+        ])
+      end
+
+    ctx = start_context(experiments, [])
+    switchback = {ABSmartly.Context, :switchback_assign, 3}
+    clock = {ABSmartly.Context, :now_millis, 1}
+
+    counts =
+      count_calls(ctx, [switchback, clock], fn ->
+        for _ <- 1..20, do: Context.peek_variable_value(ctx, "color", "none")
+        for _ <- 1..20, do: Context.variable_value(ctx, "color", "none")
+      end)
+
+    # The one clock read is the first exposure's timestamp.
+    assert counts == %{switchback => 0, clock => 1}
+  end
+
+  # A read of a key shared by 40 unit experiments, where the first one wins,
+  # does the same work whether or not the payload has a switchback, and that
+  # work does not grow with the key's experiments (a per-read scan of them
+  # would about double it).
+  test "a unit-only variable read does no per-read work for its key's experiments" do
+    config = [
+      %{"name" => "A", "config" => ~s({"color":"red"})},
+      %{"name" => "B", "config" => ~s({"color":"blue"})}
+    ]
+
+    switchback =
+      experiment("sb")
+      |> Map.merge(%{
+        "randomizationType" => "switchback",
+        "switchbackClusters" => %Jason.OrderedObject{values: [{"session_id", "city"}]},
+        "switchbackStartAt" => 0,
+        "switchbackPeriodMs" => 3_600_000,
+        "variants" => [
+          %{"name" => "A", "config" => ~s({"size":1})},
+          %{"name" => "B", "config" => ~s({"size":2})}
+        ]
+      })
+
+    reductions = fn experiments ->
+      ctx = start_context(experiments, [])
+      for _ <- 1..20, do: Context.variable_value(ctx, "color", "none")
+      {:reductions, before} = Process.info(ctx, :reductions)
+      for _ <- 1..200, do: Context.variable_value(ctx, "color", "none")
+      {:reductions, later} = Process.info(ctx, :reductions)
+      div(later - before, 200)
+    end
+
+    units = fn n -> for i <- 1..n, do: experiment("plain_#{i}") |> Map.put("variants", config) end
+
+    one = reductions.(units.(1))
+    forty = reductions.(units.(40))
+    forty_with_switchback = reductions.(units.(40) ++ [switchback])
+
+    assert forty - one <= 20, "1 vs 40 experiments: #{one} vs #{forty} reductions per read"
+
+    assert forty_with_switchback - forty <= 20,
+           "#{forty} vs #{forty_with_switchback} reductions per read"
+  end
+
+  # Installing data without switchbacks builds no switchback identity.
+  test "installing data without switchbacks does no switchback work" do
+    config = [%{"name" => "A", "config" => ~s({"color":"red","size":1})}]
+    experiments = for i <- 1..20, do: experiment("plain_#{i}") |> Map.put("variants", config)
+    ctx = start_context(experiments, [])
+    identity = {ABSmartly.Context, :switchback_identity, 2}
+
+    counts =
+      count_calls(ctx, [identity], fn ->
+        :ok = Context.set_data(ctx, %{"experiments" => experiments})
+      end)
+
+    assert counts == %{identity => 0}
+    assert :sys.get_state(ctx).switchbacks == %{}
   end
 end

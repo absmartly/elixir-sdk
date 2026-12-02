@@ -14,7 +14,8 @@ defmodule ABSmartly.Types do
             environment: String.t(),
             retries: non_neg_integer(),
             timeout: non_neg_integer(),
-            publisher: module()
+            publisher: module(),
+            application_version: String.t() | non_neg_integer() | nil
           }
 
     @enforce_keys [:endpoint, :api_key, :application, :environment]
@@ -25,7 +26,10 @@ defmodule ABSmartly.Types do
       :environment,
       retries: 5,
       timeout: 3000,
-      publisher: ABSmartly.DefaultContextPublisher
+      publisher: ABSmartly.DefaultContextPublisher,
+      # Sent as X-Application-Version when it is a whole number of 1 to 18
+      # digits; otherwise (or nil) the header is "0".
+      application_version: nil
     ]
   end
 
@@ -60,14 +64,36 @@ defmodule ABSmartly.Types do
       :assignment_rules,
       :custom_field_values,
       :holdout_ids,
-      :holdout_type
+      :holdout_type,
+      :randomization_type,
+      :switchback_clusters,
+      :switchback_cluster_values,
+      :switchback_start_at,
+      :switchback_period_ms,
+      :switchback_carryover_duration_ms,
+      :switchback_burn_in_duration_ms,
+      :switchback_burn_out_duration_ms,
+      :switchback_design_type,
+      :switchback_estimand
     ]
 
     @doc """
     Create ExperimentData from API JSON.
+
+    `switchbackClusters` is an ordered object, and its order decides which
+    unit serves a switchback experiment. It is kept as a `Jason.OrderedObject`
+    when it is one (as `ABSmartly.HTTP.Client.fetch_context/6` decodes it) or
+    a list of `{unit_type, path}` pairs. A plain map has no order, so one with
+    more than one entry cannot be served: the experiment is an ineligible
+    control and records no exposure.
     """
     def from_map(map) when is_map(map) do
-      required_fields = ["id", "name", "unitType", "split"]
+      # A switchback is served by its cluster map; its unitType is optional.
+      required_fields =
+        if map["randomizationType"] == "switchback",
+          do: ["id", "name", "split"],
+          else: ["id", "name", "unitType", "split"]
+
       missing = Enum.filter(required_fields, &is_nil(map[&1]))
 
       if missing != [] do
@@ -104,7 +130,82 @@ defmodule ABSmartly.Types do
         holdout_ids: holdout_ids(map["holdoutIds"]),
         holdout_type: if(is_binary(map["holdoutType"]), do: map["holdoutType"])
       }
+      |> put_randomization(map)
     end
+
+    # The switchback fields are read only for a switchback, so another
+    # experiment (with or without a `randomizationType`, such as "unit")
+    # decodes as in 1.0.0, keeping any string type it was sent.
+    defp put_randomization(experiment, %{"randomizationType" => "switchback"} = map) do
+      %{
+        experiment
+        | randomization_type: "switchback",
+          switchback_clusters: switchback_clusters(map),
+          switchback_cluster_values: switchback_cluster_values(map["switchbackClusterValues"]),
+          switchback_start_at: integer_or_nil(map["switchbackStartAt"]),
+          switchback_period_ms: integer_or_nil(map["switchbackPeriodMs"]),
+          switchback_carryover_duration_ms: integer_or_nil(map["switchbackCarryoverDurationMs"]),
+          switchback_burn_in_duration_ms: integer_or_nil(map["switchbackBurnInDurationMs"]),
+          switchback_burn_out_duration_ms: integer_or_nil(map["switchbackBurnOutDurationMs"]),
+          switchback_design_type: string_or_nil(map["switchbackDesignType"]),
+          switchback_estimand: string_or_nil(map["switchbackEstimand"])
+      }
+    end
+
+    defp put_randomization(experiment, %{"randomizationType" => type}) when is_binary(type),
+      do: %{experiment | randomization_type: type}
+
+    defp put_randomization(experiment, _map), do: experiment
+
+    # Like an unknown field, a switchback field of an unexpected type never
+    # fails the context: it is nil, which makes a switchback unservable.
+    defp string_or_nil(value) when is_binary(value), do: value
+    defp string_or_nil(_value), do: nil
+
+    defp integer_or_nil(value), do: ABSmartly.Types.HoldoutData.integer_id(value)
+
+    defp switchback_clusters(map) do
+      case map["switchbackClusters"] do
+        nil ->
+          nil
+
+        %Jason.OrderedObject{} = clusters ->
+          clusters
+
+        pairs when is_list(pairs) ->
+          if Enum.all?(pairs, &match?({_, _}, &1)), do: %Jason.OrderedObject{values: pairs}
+
+        %{} = clusters when map_size(clusters) <= 1 and not is_struct(clusters) ->
+          %Jason.OrderedObject{values: Map.to_list(clusters)}
+
+        %{} = clusters when not is_struct(clusters) ->
+          Logger.warning(
+            "Ignoring switchbackClusters for experiment #{inspect(map["name"])}: " <>
+              "an unordered map of #{map_size(clusters)} entries has no declared order"
+          )
+
+          nil
+
+        _other ->
+          nil
+      end
+    end
+
+    # The allow-list. An integer or a boolean is its text, as Jackson reads
+    # it into the Java SDK's String[]; other non-strings never match a cluster
+    # key but keep the list non-empty, so they never widen it to every value.
+    # A float is one of those: Jackson keeps a float's source text ("1e3",
+    # "3.0"), which a decoded float no longer has, and a float is never a
+    # cluster key anyway. The backend only sends strings.
+    # A value that is not a list is kept as is: the context treats the cluster
+    # configuration as unreadable rather than admitting every value.
+    defp switchback_cluster_values(values) when is_list(values),
+      do: Enum.map(values, &allowed_value/1)
+
+    defp switchback_cluster_values(values), do: values
+
+    defp allowed_value(value) when is_integer(value) or is_boolean(value), do: to_string(value)
+    defp allowed_value(value), do: value
 
     # The ids of the holdouts covering this experiment. Like an unknown field,
     # a value that is not a list of integers never fails the context: anything
@@ -133,7 +234,7 @@ defmodule ABSmartly.Types do
         other ->
           Logger.warning(
             "Ignoring assignmentRules for experiment #{inspect(map["name"])}: " <>
-              "expected a JSON string but got #{inspect(other)}"
+              "expected a JSON string but got #{ABSmartly.Utils.json_type(other)}"
           )
 
           nil
@@ -147,7 +248,13 @@ defmodule ABSmartly.Types do
     # collector payloads are rejected up front instead of crashing evaluation.
     def validate!(map, split) do
       check!(is_binary(map["name"]), "name must be a string")
-      check!(is_binary(map["unitType"]), "unitType must be a string")
+
+      check!(
+        is_binary(map["unitType"]) or
+          (is_nil(map["unitType"]) and map["randomizationType"] == "switchback"),
+        "unitType must be a string"
+      )
+
       check!(number_list?(split), "split must be a list of numbers")
 
       traffic = map["trafficSplit"]

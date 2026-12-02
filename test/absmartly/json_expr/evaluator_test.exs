@@ -312,15 +312,148 @@ defmodule ABSmartly.JSONExpr.EvaluatorTest do
       assert Evaluator.evaluate(expr, %{}) == nil
     end
 
-    test "contains is an alias for in (haystack-first)" do
-      assert Evaluator.evaluate(%{"contains" => [%{"value" => [1, 2, 3]}, %{"value" => 2}]}, %{}) ==
-               true
+    # Every `in` case, [haystack, needle, expected], each also run through
+    # `contains`, which must give the same result (the owner's cross-SDK
+    # rule; JS operators/in.ts).
+    @in_cases [
+      # list haystack: an element that compares equal, converting the needle
+      # to the element's type and comparing lists and maps by value (JS compare)
+      {[1, 2, 3], 2, true},
+      {[1, 2, 3], 4, false},
+      {[1, 2, 3], 2.0, true},
+      {[1, 2, 3], "2", true},
+      {["1", "2"], 2, true},
+      {["a", "b"], "b", true},
+      {["a", "b"], "B", false},
+      {["A", "B"], "b", false},
+      {[true, false], true, true},
+      {[true], false, false},
+      {[true], 1, true},
+      {[nil, 1], 1, true},
+      {[[1], [2]], [2], true},
+      {[%{"a" => 1}], %{"a" => 1}, true},
+      {[], 1, false},
+      # string haystack: a substring of the needle converted to a string
+      {"abcd", "bc", true},
+      {"abcd", "xyz", false},
+      {"abcd", "BC", false},
+      {"ABCD", "bc", false},
+      {"abcd", "", true},
+      {"", "", true},
+      {"", "a", false},
+      {"abc123", 123, true},
+      {"abc123", 12.0, true},
+      {"abc1.5", 1.5, true},
+      {"is true", true, true},
+      {"is false", false, true},
+      {"naïve café", "é", true},
+      {"abc", [1], false},
+      {"abc", %{}, false},
+      # map haystack: a key equal to the needle converted to a string
+      {%{"a" => 1, "b" => 2}, "a", true},
+      {%{"a" => 1}, "c", false},
+      {%{"a" => 1}, "A", false},
+      {%{"A" => 1}, "a", false},
+      {%{"1" => true}, 1, true},
+      {%{"true" => 1}, true, true},
+      {%{}, "a", false},
+      {%{"a" => 1}, [1], false},
+      # no trimming and no Unicode normalisation: the needle is matched as is
+      # (é below is NFC "\u00E9" against NFD "e\u0301")
+      {%{"a" => 1}, " a", false},
+      {"abcd", " bc", false},
+      {["a", "b"], " a", false},
+      {["\u00E9"], "e\u0301", false},
+      {"cafe\u0301", "\u00E9", false},
+      {%{"\u00E9" => 1}, "e\u0301", false},
+      {["a", "b"], "a ", false},
+      {"abcd", "bc ", false},
+      {%{"a" => 1}, "a ", false},
+      {[" a"], "a", false},
+      {" abc", " a", true},
+      {%{" a" => 1}, "a", false},
+      {"a  b", "a b", false},
+      {["e\u0301"], "\u00E9", false},
+      {%{"e\u0301" => 1}, "\u00E9", false},
+      {"caf\u00E9", "e\u0301", false},
+      {"cafe\u0301", "e", true},
+      # list haystack: each element is compared with the needle converted to
+      # the element's type; an element is never searched as a substring
+      {[1], "1abc", true},
+      {[1], true, true},
+      {[true], [1], true},
+      {["abcd"], "bc", false},
+      # map haystack: key presence, whatever the value; whole keys only; the
+      # needle converted as JS stringConvert does
+      {%{"a" => nil}, "a", true},
+      {%{"a" => false}, "a", true},
+      {%{"ab" => 1}, "a", false},
+      {%{"ab" => 1}, "b", false},
+      {%{"" => 1}, "", true},
+      {%{"2" => 1}, 2.0, true},
+      # any other haystack gives null
+      {1, 1, nil},
+      {12, 1, nil},
+      {true, true, nil},
+      {1.5, 1.5, nil},
+      # a null operand gives null
+      {nil, 1, nil},
+      {[1, 2], nil, nil},
+      {"abc", nil, nil},
+      {%{"a" => 1}, nil, nil},
+      {nil, nil, nil}
+    ]
 
-      assert Evaluator.evaluate(%{"contains" => [%{"value" => "abcd"}, %{"value" => "bc"}]}, %{}) ==
-               true
+    test "contains gives the same result as in for every in case" do
+      for {haystack, needle, expected} <- @in_cases,
+          op <- ["in", "contains"] do
+        expr = %{op => [%{"value" => haystack}, %{"value" => needle}]}
 
-      assert Evaluator.evaluate(%{"contains" => [%{"value" => [1, 2, 3]}, %{"value" => 4}]}, %{}) ==
-               false
+        assert Evaluator.evaluate(expr, %{}) == expected,
+               "#{op}(#{inspect(haystack)}, #{inspect(needle)})"
+      end
+    end
+
+    # The operand shape and evaluation order of a binary operator, the same
+    # for contains as for in (JS operators/binary.ts): the first two
+    # arguments are used, fewer than two (or a non-list) gives null, and the
+    # needle is not evaluated when the haystack is null.
+    test "contains takes its operands like in" do
+      for op <- ["in", "contains"] do
+        assert Evaluator.evaluate(
+                 %{op => [%{"value" => "abc"}, %{"value" => "b"}, %{"value" => "z"}]},
+                 %{}
+               ) == true
+
+        assert Evaluator.evaluate(%{op => [%{"value" => "abc"}]}, %{}) == nil
+        assert Evaluator.evaluate(%{op => %{"value" => "abc"}}, %{}) == nil
+        assert Evaluator.evaluate(%{op => []}, %{}) == nil
+
+        # The unknown operator would log a warning if it were evaluated.
+        ABSmartly.Test.LogProbe.with_probe(self(), fn ->
+          Evaluator.evaluate(%{"bogus" => 1}, %{})
+          assert_receive {:probe_log, %{level: :warning}}
+
+          assert Evaluator.evaluate(%{op => [%{"value" => nil}, %{"bogus" => 1}]}, %{}) == nil
+          refute_receive {:probe_log, _}, 20, op
+        end)
+      end
+    end
+
+    test "contains reads its operands in the same order as in, from variables too" do
+      vars = %{"tags" => ["beta", "pro"], "name" => "alpha-beta", "flags" => %{"beta" => true}}
+
+      for haystack <- ["tags", "name", "flags"],
+          needle <- ["beta", "gamma"] do
+        args = [%{"var" => haystack}, %{"value" => needle}]
+        swapped = [%{"value" => needle}, %{"var" => haystack}]
+
+        assert Evaluator.evaluate(%{"contains" => args}, vars) ==
+                 Evaluator.evaluate(%{"in" => args}, vars)
+
+        assert Evaluator.evaluate(%{"contains" => swapped}, vars) ==
+                 Evaluator.evaluate(%{"in" => swapped}, vars)
+      end
     end
   end
 

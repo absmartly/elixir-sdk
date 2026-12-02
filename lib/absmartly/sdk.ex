@@ -8,8 +8,6 @@ defmodule ABSmartly.SDK do
   - `create_context_with/4`: Uses pre-fetched data directly
   """
 
-  require Logger
-
   alias ABSmartly.{Context, HTTP, Types}
 
   @type t :: %__MODULE__{
@@ -30,6 +28,10 @@ defmodule ABSmartly.SDK do
   ## Optional Parameters
     * `:timeout` - Connection timeout in milliseconds (default: 3000)
     * `:retries` - Number of retry attempts for failed requests (default: 5)
+    * `:application_version` - Your application's version, sent as the
+      `X-Application-Version` header when it is a whole number of 1 to 18
+      digits (an integer, or a string of ASCII digits); anything else, and the
+      default `nil`, is sent as `0`
   """
   def new(opts) when is_list(opts) do
     with :ok <- validate_required_params(opts) do
@@ -77,7 +79,8 @@ defmodule ABSmartly.SDK do
       application: Keyword.fetch!(opts, :application),
       environment: Keyword.fetch!(opts, :environment),
       timeout: Keyword.get(opts, :timeout, 3000),
-      retries: Keyword.get(opts, :retries, 5)
+      retries: Keyword.get(opts, :retries, 5),
+      application_version: Keyword.get(opts, :application_version)
     }
   end
 
@@ -98,7 +101,8 @@ defmodule ABSmartly.SDK do
            config.application,
            config.environment,
            config.retries,
-           config.timeout
+           config.timeout,
+           Map.get(config, :application_version)
          ) do
       {:ok, data} ->
         case convert_context_data(data) do
