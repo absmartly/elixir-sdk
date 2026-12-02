@@ -71,16 +71,6 @@ defmodule ABSmartly.FailureSemanticsTest do
     {ctx, endpoint}
   end
 
-  # Handlers run in the logging process before its reply, so no wait.
-  defp collect_probe_messages(acc) do
-    receive do
-      {:probe_log, event} ->
-        collect_probe_messages([ABSmartly.Test.LogProbe.message(event) | acc])
-    after
-      0 -> Enum.reverse(acc)
-    end
-  end
-
   defp exposure_names(event_map), do: Enum.map(event_map["exposures"], & &1["name"])
 
   describe "publish/1 when the publisher fails" do
@@ -502,7 +492,7 @@ defmodule ABSmartly.FailureSemanticsTest do
           ABSmartly.Test.LogProbe.with_probe(ctx, fn ->
             assert {:error, reason} = Context.refresh(ctx)
             assert reason =~ "secret-config-marker"
-            collect_probe_messages([])
+            ABSmartly.Test.LogProbe.drain()
           end)
 
         assert Enum.any?(messages, &(&1 =~ "Event handler")), inspect(messages)
@@ -544,7 +534,7 @@ defmodule ABSmartly.FailureSemanticsTest do
         messages =
           ABSmartly.Test.LogProbe.with_probe(ctx, fn ->
             :ok = Context.track(ctx, "secret-goal-marker", %{"secret-prop-marker" => 1})
-            collect_probe_messages([])
+            ABSmartly.Test.LogProbe.drain()
           end)
 
         assert Enum.any?(messages, &(&1 =~ "Event handler")), inspect(messages)
@@ -596,11 +586,9 @@ defmodule ABSmartly.FailureSemanticsTest do
       messages =
         ABSmartly.Test.LogProbe.with_probe(ctx, fn ->
           assert {:error, "Invalid context data" <> _} = Context.refresh(ctx)
-          collect_probe_messages([])
+          ABSmartly.Test.LogProbe.drain()
         end)
 
-      # The parser was reached (it logged the experiment and byte offset)
-      # before the install failed, and neither log carries the config.
       assert Enum.any?(
                messages,
                &(&1 =~

@@ -59,18 +59,8 @@ defmodule ABSmartly.LogRedactionTest do
   defp logged(pids, fun) do
     LogProbe.with_probe(pids, fn ->
       fun.()
-      collect([])
+      LogProbe.drain()
     end)
-  end
-
-  # Logger handlers run in the logging process before it replies (or exits),
-  # so every forwarded message is already in the mailbox: no quiet period.
-  defp collect(acc) do
-    receive do
-      {:probe_log, event} -> collect([LogProbe.message(event) | acc])
-    after
-      0 -> Enum.reverse(acc)
-    end
   end
 
   defp assert_redacted(messages, expected) do

@@ -89,6 +89,29 @@ defmodule ABSmartly.Test.LogProbeTest do
     await_removed(pid, 100)
   end
 
+  # message/1 also renders an OTP report that Elixir has not translated (as
+  # when the translator is off), with its values intact.
+  test "message renders an untranslated OTP report" do
+    report = %{
+      label: {:gen_server, :terminate},
+      name: self(),
+      reason: :marker_reason,
+      last_message: :m,
+      state: :s,
+      log: [],
+      client_info: :undefined,
+      process_label: :undefined
+    }
+
+    event = %{
+      level: :error,
+      msg: {:report, report},
+      meta: %{report_cb: &:gen_server.format_log/2}
+    }
+
+    assert LogProbe.message(event) =~ "marker_reason"
+  end
+
   defp await_removed(pid, remaining) do
     if pid in LogProbe.subscribers() do
       assert remaining > 0

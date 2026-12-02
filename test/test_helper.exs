@@ -127,16 +127,30 @@ defmodule ABSmartly.Test.LogProbe do
     {:noreply, state}
   end
 
-  # The message of a received {:probe_log, event}, rendered as Logger prints
-  # it (strings, formats and reports, including OTP crash reports).
+  # A large numeric limit, not :infinity: OTP's report callbacks reject
+  # chars_limit: :infinity for untranslated reports.
+  @render_limit 1_000_000
+
   def message(event) do
     {_, formatter} =
-      Logger.Formatter.new(format: "$message", colors: [enabled: false], truncate: :infinity)
+      Logger.Formatter.new(format: "$message", colors: [enabled: false], truncate: @render_limit)
 
     event
     |> Map.put_new(:meta, %{})
     |> Logger.Formatter.format(formatter)
     |> IO.chardata_to_string()
+  end
+
+  # The messages already forwarded to the caller, rendered. Call it after a
+  # synchronous reply, a same-process call or a matching :DOWN from the
+  # logging process: handlers run there before it replies or exits, so
+  # every message is queued by then and no wait is needed.
+  def drain(acc \\ []) do
+    receive do
+      {:probe_log, event} -> drain([message(event) | acc])
+    after
+      0 -> Enum.reverse(acc)
+    end
   end
 end
 
