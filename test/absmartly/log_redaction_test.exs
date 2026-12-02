@@ -273,6 +273,18 @@ defmodule ABSmartly.LogRedactionTest do
     refute report =~ @marker
   end
 
+  # format_status/1 gets the reason as a bare exception or as
+  # {exception, stacktrace}; both keep only the exception module.
+  test "format_status reduces an exception reason in either shape" do
+    exception = %RuntimeError{message: @marker}
+
+    for reason <- [exception, {exception, [{__MODULE__, :f, 0, []}]}] do
+      %{reason: reduced} = Context.format_status(%{reason: reason})
+      assert reduced == %RuntimeError{message: "RuntimeError"}, inspect(reason)
+      refute inspect(reduced) =~ @marker
+    end
+  end
+
   # A stop with an atom reason keeps it; a raw Erlang error keeps its kind.
   test "a crash report keeps an atom reason and a raw error's kind" do
     for {reason, expected} <- [
