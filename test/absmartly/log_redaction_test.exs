@@ -63,11 +63,13 @@ defmodule ABSmartly.LogRedactionTest do
     end)
   end
 
+  # Logger handlers run in the logging process before it replies (or exits),
+  # so every forwarded message is already in the mailbox: no quiet period.
   defp collect(acc) do
     receive do
       {:probe_log, event} -> collect([LogProbe.message(event) | acc])
     after
-      50 -> Enum.reverse(acc)
+      0 -> Enum.reverse(acc)
     end
   end
 

@@ -71,12 +71,13 @@ defmodule ABSmartly.FailureSemanticsTest do
     {ctx, endpoint}
   end
 
+  # Handlers run in the logging process before its reply, so no wait.
   defp collect_probe_messages(acc) do
     receive do
       {:probe_log, event} ->
         collect_probe_messages([ABSmartly.Test.LogProbe.message(event) | acc])
     after
-      50 -> Enum.reverse(acc)
+      0 -> Enum.reverse(acc)
     end
   end
 
@@ -597,6 +598,15 @@ defmodule ABSmartly.FailureSemanticsTest do
           assert {:error, "Invalid context data" <> _} = Context.refresh(ctx)
           collect_probe_messages([])
         end)
+
+      # The parser was reached (it logged the experiment and byte offset)
+      # before the install failed, and neither log carries the config.
+      assert Enum.any?(
+               messages,
+               &(&1 =~
+                   ~r/Failed to parse variant config JSON of experiment "sb_rejected" at byte \d+/)
+             ),
+             inspect(messages)
 
       assert Enum.any?(messages, &(&1 =~ "Failed to refresh context")), inspect(messages)
       refute Enum.any?(messages, &(&1 =~ "secret-variant-marker")), inspect(messages)
