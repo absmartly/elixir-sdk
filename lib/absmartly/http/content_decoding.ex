@@ -18,10 +18,22 @@ defmodule ABSmartly.HTTP.ContentDecoding do
   def accept_encoding(true = _brotli?), do: "br, gzip"
   def accept_encoding(false), do: "gzip"
 
-  # The :brotli_nif setting exists only so tests can run as if the package
-  # were missing.
-  def brotli_available?,
-    do: Code.ensure_loaded?(Application.get_env(:absmartly, :brotli_nif, :brotli_nif))
+  # Checked once and remembered: a NIF that fails to load logs a warning on
+  # every load attempt. The :brotli_nif setting exists only so tests can run
+  # as if the package were missing.
+  def brotli_available? do
+    module = Application.get_env(:absmartly, :brotli_nif, :brotli_nif)
+
+    case :persistent_term.get({__MODULE__, module}, nil) do
+      nil ->
+        available? = Code.ensure_loaded?(module)
+        :persistent_term.put({__MODULE__, module}, available?)
+        available?
+
+      available? ->
+        available?
+    end
+  end
 
   # Decodes a context response by its Content-Encoding. A body without one, or
   # with `identity` or a coding the SDK does not decode, is used as it is, as
@@ -52,11 +64,13 @@ defmodule ABSmartly.HTTP.ContentDecoding do
 
   defp decode_coding(_coding, data), do: {:ok, data}
 
+  # Every gzip member is decoded, as `:zlib.gunzip/1` does; bytes after the
+  # last member, or a missing trailer, fail.
   def gunzip(data, max \\ @max_decoded_size) do
     z = :zlib.open()
 
     try do
-      :ok = :zlib.inflateInit(z, 31)
+      :ok = :zlib.inflateInit(z, 31, :reset)
       inflate(z, :zlib.safeInflate(z, data), [], 0, max)
     rescue
       ErlangError -> :error

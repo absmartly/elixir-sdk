@@ -12,7 +12,7 @@ defmodule ABSmartly.ContextFetchCompressionTest do
   use ExUnit.Case, async: false
 
   alias ABSmartly.{Context, SDK}
-  alias ABSmartly.HTTP.ContentDecoding
+  alias ABSmartly.HTTP.{Client, ContentDecoding}
 
   defp context_body(name) do
     Jason.encode!(%{
@@ -101,13 +101,29 @@ defmodule ABSmartly.ContextFetchCompressionTest do
       GenServer.stop(ctx)
     end
 
-    # As in 1.1.0: a coding the SDK cannot decode leaves the body as it is.
-    test "a br body is not decoded", %{server: server} do
-      serve(server, "exp_br", "br")
-
-      assert SDK.create_context(sdk(server), %{"session_id" => "u1"}) ==
-               {:error, "Invalid JSON response"}
+    # As in 1.1.0: a coding the SDK cannot decode leaves the body as it is,
+    # so plain JSON labelled br still loads.
+    test "a br body is used as it is", %{server: server} do
+      serve(server, "exp_br_label", "br", context_body("exp_br_label"))
+      {:ok, ctx} = SDK.create_context(sdk(server), %{"session_id" => "u1"})
+      assert experiments(ctx) == ["exp_br_label"]
+      GenServer.stop(ctx)
     end
+  end
+
+  test "the publish PUT is unchanged: it asks for no encoding", %{server: server} do
+    assert :ok =
+             Client.publish_events(
+               "http://127.0.0.1:#{server.port}",
+               "test-api-key",
+               "website",
+               "test",
+               %{"units" => []},
+               0
+             )
+
+    assert [%{method: "PUT"} = request] = collect_requests(1)
+    refute List.keymember?(request.headers, "accept-encoding", 0)
   end
 
   # A retried fetch decodes the response that finally succeeds.
@@ -170,6 +186,9 @@ defmodule ABSmartly.ContextFetchCompressionTest do
         {"a corrupt gzip body", "gzip", "not gzip"},
         {"a truncated gzip body", "gzip",
          binary_part(:zlib.gzip(String.duplicate("x", 4096)), 0, 20)},
+        {"a gzip body without its trailer", "gzip",
+         binary_part(:zlib.gzip("{}"), 0, byte_size(:zlib.gzip("{}")) - 8)},
+        {"a gzip body with trailing bytes", "gzip", :zlib.gzip("{}") <> "junk"},
         {"a corrupt br body", "br", "not brotli"}
       ] do
     @coding coding
@@ -192,6 +211,11 @@ defmodule ABSmartly.ContextFetchCompressionTest do
     assert ContentDecoding.unbrotli(encode(body, "br")) == {:ok, body}
     assert ContentDecoding.unbrotli(encode(body, "br"), 100_000) == {:ok, body}
     assert ContentDecoding.unbrotli(encode(body, "br"), 99_999) == :error
+  end
+
+  test "every member of a multi-member gzip body is decoded" do
+    assert ContentDecoding.gunzip(:zlib.gzip(~s({"experiments":)) <> :zlib.gzip("[]}")) ==
+             {:ok, ~s({"experiments":[]})}
   end
 
   test "a br body whose output spans several decoder buffers is decoded" do
@@ -290,7 +314,7 @@ defmodule ABSmartly.ContextFetchCompressionTest do
 
   defp read_request(socket, acc) do
     case String.split(acc, "\r\n\r\n", parts: 2) do
-      [head, _rest] ->
+      [head, rest] ->
         [request_line | header_lines] = String.split(head, "\r\n")
         [method | _] = String.split(request_line, " ")
 
@@ -299,12 +323,21 @@ defmodule ABSmartly.ContextFetchCompressionTest do
             {String.downcase(k), String.trim(v)}
           end
 
+        {_, length} = List.keyfind(headers, "content-length", 0, {nil, "0"})
+        read_body(socket, rest, String.to_integer(length))
         %{method: method, headers: headers}
 
       [_partial] ->
         {:ok, chunk} = :gen_tcp.recv(socket, 0, 5000)
         read_request(socket, acc <> chunk)
     end
+  end
+
+  defp read_body(_socket, body, length) when byte_size(body) >= length, do: body
+
+  defp read_body(socket, body, length) do
+    {:ok, chunk} = :gen_tcp.recv(socket, 0, 5000)
+    read_body(socket, body <> chunk, length)
   end
 
   defp header(request, name) do
