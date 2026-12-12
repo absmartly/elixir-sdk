@@ -39,16 +39,18 @@ defmodule ABSmartly.CrossSDKScenariosTest do
   Replays the cross-SDK conformance scenarios for holdouts (203-227), custom
   assignment rules (230-239, 300-314, 324-330), the semver operators (240-245,
   315-319, 331-332), audience re-evaluation (246-247), system attributes
-  (248-253), blank client applications (322-323) and switchbacks (400-426:
-  the golden vectors, cluster serving, precedence and exposures; 421 is the
-  ungated inertness baseline) against the real `ABSmartly.Context` API.
+  (248-253), blank client applications (322-323), shared variable keys
+  (340-368) and switchbacks (400-426: the golden vectors, cluster serving,
+  precedence and exposures; 421 is the ungated inertness baseline) against the
+  real `ABSmartly.Context` API.
 
   A scenario runs unless it `requires` a capability this SDK does not have
   (see `@unsupported`), as in the cross-SDK harness.
 
   The scenarios are vendored from absmartly/cross-sdk-tests (see the `source`
   field of `test/fixtures/cross_sdk_scenarios.json`); their expected results
-  and events were recorded from the JavaScript reference SDK. As in the
+  and events were recorded from the JavaScript reference SDK (340-368 from
+  the Java reference SDK). As in the
   harness, an expected event's `data` is matched on the keys it lists (at
   every depth; lists must have the same length), and a step's `events` must be
   exactly the events that step emitted, in order.
@@ -94,21 +96,34 @@ defmodule ABSmartly.CrossSDKScenariosTest do
 
   # Guards the vendored set: every scenario of the pinned ranges is present,
   # so dropping one while updating the fixture fails here.
-  test "the fixture has every scenario of 203-227, 230-253, 300-332 and 400-426" do
+  test "the fixture has every scenario of 203-227, 230-253, 300-332, 340-368 and 400-426" do
     numbers =
       Enum.map(@scenarios, &(&1["name"] |> String.split(" ") |> hd() |> String.to_integer()))
 
     assert Enum.sort(numbers) ==
              Enum.to_list(203..227) ++
-               Enum.to_list(230..253) ++ Enum.to_list(300..332) ++ Enum.to_list(400..426)
+               Enum.to_list(230..253) ++
+               Enum.to_list(300..332) ++ Enum.to_list(340..368) ++ Enum.to_list(400..426)
   end
 
   test "every holdout scenario runs" do
     holdout_scenarios =
       Enum.filter(@scenarios, &Enum.any?(&1["requires"] || [], fn r -> r =~ "holdout" end))
 
-    assert length(holdout_scenarios) == 25
+    assert length(holdout_scenarios) == 30
     refute Enum.any?(holdout_scenarios, &Enum.any?(&1["requires"], fn r -> r in @unsupported end))
+  end
+
+  test "every shared variable key scenario runs" do
+    shared_key_scenarios =
+      Enum.filter(@scenarios, &("sharedVariableKeys" in (&1["requires"] || [])))
+
+    assert length(shared_key_scenarios) == 29
+
+    refute Enum.any?(
+             shared_key_scenarios,
+             &Enum.any?(&1["requires"], fn r -> r in @unsupported end)
+           )
   end
 
   test "every switchback scenario runs" do
@@ -133,7 +148,8 @@ defmodule ABSmartly.CrossSDKScenariosTest do
       emitted = Agent.get_and_update(events, &{Enum.reverse(&1), []})
       expect = step["expect"]
 
-      assert normalize(result) == expect["result"],
+      assert unordered(step["action"], normalize(result)) ==
+               unordered(step["action"], expect["result"]),
              "#{step["action"]} #{inspect(step["params"])}: result #{inspect(result)}"
 
       expected_events = expect["events"] || []
@@ -266,6 +282,8 @@ defmodule ABSmartly.CrossSDKScenariosTest do
         "publish" -> ok(Context.publish(ctx))
         "refresh" -> ok(Context.refresh(ctx, as_fetched(params["newData"])))
         "setUnit" -> ok(Context.set_unit(ctx, params["unitType"], params["uid"]))
+        "variableKeys" -> Map.keys(Context.variable_keys(ctx))
+        "variableKeysMap" -> Context.variable_keys(ctx)
       end
 
     {result, ctx}
@@ -286,6 +304,15 @@ defmodule ABSmartly.CrossSDKScenariosTest do
     do: Context.peek_variable_value(ctx, params["key"], params["defaultValue"])
 
   defp ok(:ok), do: nil
+
+  # As in the harness, the keys of `variableKeys` and the experiment lists of
+  # `variableKeysMap` are compared as multisets.
+  defp unordered("variableKeys", keys) when is_list(keys), do: Enum.sort(keys)
+
+  defp unordered("variableKeysMap", %{} = map),
+    do: Map.new(map, fn {key, names} -> {key, Enum.sort(names)} end)
+
+  defp unordered(_action, result), do: result
 
   # Event payloads are SDK structs; compare them through their wire format.
   defp normalize(%Types.Exposure{} = exposure), do: Types.Exposure.to_map(exposure)

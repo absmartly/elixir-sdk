@@ -1,7 +1,7 @@
 defmodule ABSmartly.MixProject do
   use Mix.Project
 
-  @version "1.1.0"
+  @version "1.1.1"
   @source_url "https://github.com/absmartly/elixir-sdk"
 
   def project do
@@ -31,6 +31,8 @@ defmodule ABSmartly.MixProject do
       {:jason, "~> 1.4"},
       {:httpoison, "~> 3.0"},
       {:murmur, "~> 2.0"},
+      # Optional: with it, context fetches request and decode Brotli (br).
+      {:brotli, "~> 0.3", optional: true},
       {:ex_doc, "~> 0.30", only: :dev, runtime: false}
     ]
   end

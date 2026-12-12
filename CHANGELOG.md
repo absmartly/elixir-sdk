@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.1] - Unreleased
+
+The context fetch asks for, and decodes, a compressed response. No public function, option or error changes.
+
+### Fixed
+
+- **The context fetch did not ask for a compressed response.** The context GET (`SDK.create_context/3`, `SDK.create_context_async/3`, `Context.refresh/1`) sent no `Accept-Encoding`, so the collector always sent the context uncompressed. It now sends `Accept-Encoding: gzip` and decodes a gzip (or `x-gzip`) response, as the Java and JavaScript SDKs do. With the optional `brotli` package installed it sends `br, gzip` and also decodes `br`. A response without `Content-Encoding`, or with `identity`, is used as before; so is a response with a coding the SDK does not decode. A gzip or br body that cannot be decoded fails the fetch with the existing `"Invalid JSON response"` error. A decoded body is limited to 512 MiB. Affects everyone fetching context data through the SDK: the context now comes compressed when the collector supports it. Contexts created from data you fetch yourself (`SDK.create_context_with/4`, `Context.refresh/2`) are unchanged. Publishing is unchanged.
+
+### Added
+
+- **Optional `brotli` dependency** (`{:brotli, "~> 0.3"}`, [erl-brotli](https://github.com/yjh0502/erl-brotli), BSD-3-Clause, no dependencies of its own). OTP has no Brotli decoder, so `br` is requested only when your application includes it; it is a NIF compiled from C at `mix deps.compile`. Without it nothing changes but `br` is not requested.
+
+### Tests
+
+- The vendored cross-SDK scenarios now include the Shared Variable Key group (340-368), which 1.0.0's shared-key rule (#7) passes unchanged.
+
 ## [1.1.0] - 2026-12-02
 
 Adds switchback experiments. Every 1.0.0 public API and behavior is kept: experiments that are not switchbacks are assigned, exposed and published exactly as in 1.0.0.
@@ -74,5 +90,6 @@ First release of the ABsmartly Elixir SDK. Requires Elixir 1.17+ and Erlang/OTP 
   - A candidate passed over because its unit was missing, and never exposed, is assigned again once that unit is set (`set_unit/3`, `set_units/2`).
   - `variable_keys/1` lists each key's experiments in id order. (#7)
 
+[1.1.1]: https://github.com/absmartly/elixir-sdk/compare/v1.1.0...HEAD
 [1.1.0]: https://github.com/absmartly/elixir-sdk/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/absmartly/elixir-sdk/releases/tag/v1.0.0

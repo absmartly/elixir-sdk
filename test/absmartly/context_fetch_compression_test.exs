@@ -1,0 +1,253 @@
+defmodule ABSmartly.ContextFetchCompressionTest do
+  @moduledoc """
+  The context GET asks for compressed bodies and decodes them (cross-SDK
+  capabilities `contextFetchCompression` and `contextFetchBrotli`): it sends
+  `Accept-Encoding: br, gzip` (`gzip` alone without the optional `brotli`
+  dependency) and decodes the body by its `Content-Encoding`, on creation and
+  on refresh. A body without `Content-Encoding` is used as it is.
+
+  The server is a `:gen_tcp` HTTP/1.1 loopback server that records each
+  request and serves the context body in the encoding the test asks for.
+  """
+  use ExUnit.Case, async: false
+
+  alias ABSmartly.{Context, SDK}
+  alias ABSmartly.HTTP.Client
+
+  defp context_body(name) do
+    Jason.encode!(%{
+      "experiments" => [
+        %{
+          "id" => 1,
+          "name" => name,
+          "iteration" => 1,
+          "unitType" => "session_id",
+          "seedHi" => 0,
+          "seedLo" => 0,
+          "split" => [0.5, 0.5],
+          "trafficSeedHi" => 0,
+          "trafficSeedLo" => 0,
+          "trafficSplit" => [0.0, 1.0],
+          "fullOnVariant" => 0,
+          "applications" => [%{"name" => "website"}],
+          "variants" => [%{"name" => "A", "config" => nil}, %{"name" => "B", "config" => nil}],
+          "audience" => nil
+        }
+      ]
+    })
+  end
+
+  defp encode(body, nil), do: body
+  defp encode(body, "gzip"), do: :zlib.gzip(body)
+  defp encode(body, "x-gzip"), do: :zlib.gzip(body)
+
+  defp encode(body, "br") do
+    {:ok, compressed} = :brotli.encode(body)
+    IO.iodata_to_binary(compressed)
+  end
+
+  defp encode(body, "br, gzip"), do: body |> encode("br") |> encode("gzip")
+
+  setup do
+    {:ok, server} = start_server()
+    on_exit(fn -> :gen_tcp.close(server.listen) end)
+    {:ok, server: server}
+  end
+
+  defp sdk(server) do
+    {:ok, sdk} =
+      SDK.new(
+        endpoint: "http://127.0.0.1:#{server.port}",
+        api_key: "test-api-key",
+        application: "website",
+        environment: "test",
+        retries: 0
+      )
+
+    sdk
+  end
+
+  # Serves `name`'s context in `coding` (the Content-Encoding header value, or
+  # nil for none) to the next GET.
+  defp serve(server, name, coding, body \\ nil) do
+    Agent.update(server.response, fn _ -> {coding, body || encode(context_body(name), coding)} end)
+  end
+
+  defp experiments(ctx), do: Context.experiments(ctx)
+
+  defp accept_encoding(request), do: header(request, "accept-encoding")
+
+  test "the context GET requests gzip and br" do
+    assert Client.brotli_available?()
+    assert Client.accept_encoding(true) == "br, gzip"
+  end
+
+  test "without the brotli dependency the context GET requests gzip only" do
+    assert Client.accept_encoding(false) == "gzip"
+  end
+
+  for coding <- [nil, "gzip", "x-gzip", "br", "br, gzip"] do
+    @coding coding
+    test "a #{coding || "plain"} context body is decoded on creation and on refresh",
+         %{server: server} do
+      serve(server, "exp_created", @coding)
+      {:ok, ctx} = SDK.create_context(sdk(server), %{"session_id" => "u1"})
+      assert experiments(ctx) == ["exp_created"]
+
+      serve(server, "exp_refreshed", @coding)
+      assert Context.refresh(ctx) == :ok
+      assert experiments(ctx) == ["exp_refreshed"]
+
+      for request <- collect_requests(2) do
+        assert request.method == "GET"
+        assert accept_encoding(request) == "br, gzip"
+      end
+
+      GenServer.stop(ctx)
+    end
+  end
+
+  test "Content-Encoding is matched case-insensitively", %{server: server} do
+    serve(server, "exp_upper", "GZIP", :zlib.gzip(context_body("exp_upper")))
+    {:ok, ctx} = SDK.create_context(sdk(server), %{"session_id" => "u1"})
+    assert experiments(ctx) == ["exp_upper"]
+    GenServer.stop(ctx)
+  end
+
+  # As in 1.1.0, a body labelled with a coding the SDK does not decode is
+  # used as it is.
+  test "a coding the SDK does not decode leaves the body as it is", %{server: server} do
+    serve(server, "exp_unknown", "utf-8", context_body("exp_unknown"))
+    {:ok, ctx} = SDK.create_context(sdk(server), %{"session_id" => "u1"})
+    assert experiments(ctx) == ["exp_unknown"]
+    GenServer.stop(ctx)
+  end
+
+  test "identity is not a coding to undo", %{server: server} do
+    serve(server, "exp_identity", "identity", context_body("exp_identity"))
+    {:ok, ctx} = SDK.create_context(sdk(server), %{"session_id" => "u1"})
+    assert experiments(ctx) == ["exp_identity"]
+    GenServer.stop(ctx)
+  end
+
+  # Undecodable bodies fail as an undecodable body did before: the same
+  # error as invalid JSON.
+  for {label, coding, body} <- [
+        {"a corrupt gzip body", "gzip", "not gzip"},
+        {"a truncated gzip body", "gzip",
+         binary_part(:zlib.gzip(String.duplicate("x", 4096)), 0, 20)},
+        {"a corrupt br body", "br", "not brotli"}
+      ] do
+    @coding coding
+    @body body
+    test "#{label} fails the context fetch", %{server: server} do
+      serve(server, nil, @coding, @body)
+
+      assert SDK.create_context(sdk(server), %{"session_id" => "u1"}) ==
+               {:error, "Invalid JSON response"}
+    end
+  end
+
+  test "gzip and br bodies are decoded up to a bound" do
+    body = String.duplicate("{}", 50_000)
+
+    assert Client.gunzip(:zlib.gzip(body)) == {:ok, body}
+    assert Client.gunzip(:zlib.gzip(body), 99_999) == :error
+    assert Client.unbrotli(encode(body, "br")) == {:ok, body}
+    assert Client.unbrotli(encode(body, "br"), 99_999) == :error
+  end
+
+  test "a br body larger than one decoder slice is decoded" do
+    body = :crypto.strong_rand_bytes(100_000) |> Base.encode64()
+    compressed = encode(body, "br")
+    assert byte_size(compressed) > 16 * 1024
+    assert Client.unbrotli(compressed) == {:ok, body}
+    assert Client.unbrotli(binary_part(compressed, 0, byte_size(compressed) - 10)) == :error
+  end
+
+  # ---------------------------------------------------------------------------
+  # Loopback HTTP/1.1 server: records each request, serves the configured
+  # context body to GETs and `{}` to anything else.
+  # ---------------------------------------------------------------------------
+
+  defp start_server do
+    test_pid = self()
+    {:ok, response} = Agent.start_link(fn -> {nil, "{}"} end)
+
+    {:ok, listen} =
+      :gen_tcp.listen(0, [
+        :binary,
+        packet: :raw,
+        active: false,
+        reuseaddr: true,
+        ip: {127, 0, 0, 1}
+      ])
+
+    {:ok, port} = :inet.port(listen)
+    spawn_link(fn -> accept_loop(listen, test_pid, response) end)
+    {:ok, %{listen: listen, port: port, response: response}}
+  end
+
+  defp accept_loop(listen, test_pid, response) do
+    case :gen_tcp.accept(listen) do
+      {:ok, socket} ->
+        handle_connection(socket, test_pid, response)
+        accept_loop(listen, test_pid, response)
+
+      {:error, _} ->
+        :ok
+    end
+  end
+
+  defp handle_connection(socket, test_pid, response) do
+    request = read_request(socket, "")
+    send(test_pid, {:request, request})
+
+    {coding, body} =
+      if request.method == "GET", do: Agent.get(response, & &1), else: {nil, "{}"}
+
+    encoding_header = if coding, do: "Content-Encoding: #{coding}\r\n", else: ""
+
+    :gen_tcp.send(
+      socket,
+      "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n" <>
+        encoding_header <>
+        "Content-Length: #{byte_size(body)}\r\nConnection: close\r\n\r\n" <> body
+    )
+
+    :gen_tcp.close(socket)
+  end
+
+  defp read_request(socket, acc) do
+    case String.split(acc, "\r\n\r\n", parts: 2) do
+      [head, _rest] ->
+        [request_line | header_lines] = String.split(head, "\r\n")
+        [method | _] = String.split(request_line, " ")
+
+        headers =
+          for line <- header_lines, [k, v] = String.split(line, ":", parts: 2) do
+            {String.downcase(k), String.trim(v)}
+          end
+
+        %{method: method, headers: headers}
+
+      [_partial] ->
+        {:ok, chunk} = :gen_tcp.recv(socket, 0, 5000)
+        read_request(socket, acc <> chunk)
+    end
+  end
+
+  defp header(request, name) do
+    for({^name, v} <- request.headers, do: v) |> Enum.join(", ")
+  end
+
+  defp collect_requests(n) do
+    for _ <- 1..n do
+      receive do
+        {:request, request} -> request
+      after
+        5000 -> flunk("expected #{n} requests")
+      end
+    end
+  end
+end
