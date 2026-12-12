@@ -12,7 +12,7 @@ defmodule ABSmartly.ContextFetchCompressionTest do
   use ExUnit.Case, async: false
 
   alias ABSmartly.{Context, SDK}
-  alias ABSmartly.HTTP.Client
+  alias ABSmartly.HTTP.ContentDecoding
 
   defp context_body(name) do
     Jason.encode!(%{
@@ -54,14 +54,14 @@ defmodule ABSmartly.ContextFetchCompressionTest do
     {:ok, server: server}
   end
 
-  defp sdk(server) do
+  defp sdk(server, retries \\ 0) do
     {:ok, sdk} =
       SDK.new(
         endpoint: "http://127.0.0.1:#{server.port}",
         api_key: "test-api-key",
         application: "website",
         environment: "test",
-        retries: 0
+        retries: retries
       )
 
     sdk
@@ -78,12 +78,46 @@ defmodule ABSmartly.ContextFetchCompressionTest do
   defp accept_encoding(request), do: header(request, "accept-encoding")
 
   test "the context GET requests gzip and br" do
-    assert Client.brotli_available?()
-    assert Client.accept_encoding(true) == "br, gzip"
+    assert ContentDecoding.brotli_available?()
+    assert ContentDecoding.accept_encoding() == "br, gzip"
   end
 
-  test "without the brotli dependency the context GET requests gzip only" do
-    assert Client.accept_encoding(false) == "gzip"
+  # The application does not include the optional brotli package.
+  defp without_brotli(_context) do
+    Application.put_env(:absmartly, :brotli_nif, :absmartly_test_no_brotli_nif)
+    on_exit(fn -> Application.delete_env(:absmartly, :brotli_nif) end)
+  end
+
+  describe "without the brotli dependency" do
+    setup :without_brotli
+
+    test "the context GET requests gzip only, and a gzip body is decoded", %{server: server} do
+      refute ContentDecoding.brotli_available?()
+      serve(server, "exp_gzip_only", "gzip")
+      {:ok, ctx} = SDK.create_context(sdk(server), %{"session_id" => "u1"})
+      assert experiments(ctx) == ["exp_gzip_only"]
+      assert [request] = collect_requests(1)
+      assert accept_encoding(request) == "gzip"
+      GenServer.stop(ctx)
+    end
+
+    # As in 1.1.0: a coding the SDK cannot decode leaves the body as it is.
+    test "a br body is not decoded", %{server: server} do
+      serve(server, "exp_br", "br")
+
+      assert SDK.create_context(sdk(server), %{"session_id" => "u1"}) ==
+               {:error, "Invalid JSON response"}
+    end
+  end
+
+  # A retried fetch decodes the response that finally succeeds.
+  test "a gzip body is decoded after a retried server error", %{server: server} do
+    serve(server, "exp_retried", "gzip")
+    Agent.update(server.failures, fn _ -> 1 end)
+    {:ok, ctx} = SDK.create_context(sdk(server, 1), %{"session_id" => "u1"})
+    assert experiments(ctx) == ["exp_retried"]
+    assert length(collect_requests(2)) == 2
+    GenServer.stop(ctx)
   end
 
   for coding <- [nil, "gzip", "x-gzip", "br", "br, gzip"] do
@@ -148,21 +182,49 @@ defmodule ABSmartly.ContextFetchCompressionTest do
     end
   end
 
-  test "gzip and br bodies are decoded up to a bound" do
+  test "gzip and br bodies are decoded up to a bound, by default 512 MiB" do
     body = String.duplicate("{}", 50_000)
 
-    assert Client.gunzip(:zlib.gzip(body)) == {:ok, body}
-    assert Client.gunzip(:zlib.gzip(body), 99_999) == :error
-    assert Client.unbrotli(encode(body, "br")) == {:ok, body}
-    assert Client.unbrotli(encode(body, "br"), 99_999) == :error
+    assert ContentDecoding.max_decoded_size() == 512 * 1024 * 1024
+    assert ContentDecoding.gunzip(:zlib.gzip(body)) == {:ok, body}
+    assert ContentDecoding.gunzip(:zlib.gzip(body), 100_000) == {:ok, body}
+    assert ContentDecoding.gunzip(:zlib.gzip(body), 99_999) == :error
+    assert ContentDecoding.unbrotli(encode(body, "br")) == {:ok, body}
+    assert ContentDecoding.unbrotli(encode(body, "br"), 100_000) == {:ok, body}
+    assert ContentDecoding.unbrotli(encode(body, "br"), 99_999) == :error
   end
 
-  test "a br body larger than one decoder slice is decoded" do
-    body = :crypto.strong_rand_bytes(100_000) |> Base.encode64()
+  test "a br body whose output spans several decoder buffers is decoded" do
+    body = :crypto.strong_rand_bytes(600_000) |> Base.encode64()
     compressed = encode(body, "br")
-    assert byte_size(compressed) > 16 * 1024
-    assert Client.unbrotli(compressed) == {:ok, body}
-    assert Client.unbrotli(binary_part(compressed, 0, byte_size(compressed) - 10)) == :error
+    assert ContentDecoding.unbrotli(compressed) == {:ok, body}
+
+    assert ContentDecoding.unbrotli(binary_part(compressed, 0, byte_size(compressed) - 10)) ==
+             :error
+  end
+
+  # 3 KiB of br (encoded by the reference brotli library) that expands to
+  # 2 GiB of zeros: decoding stops at the bound without first producing the
+  # whole output.
+  test "a br bomb stops at the bound without expanding in memory" do
+    bomb = File.read!(Path.expand("../fixtures/br_bomb_2gib.br", __DIR__))
+    gzip_bomb = :zlib.gzip(:binary.copy(<<0>>, 64 * 1024 * 1024))
+
+    for {decode, body} <- [
+          {&ContentDecoding.unbrotli/2, bomb},
+          {&ContentDecoding.gunzip/2, gzip_bomb}
+        ] do
+      task =
+        Task.async(fn ->
+          :erlang.garbage_collect()
+          before = :erlang.memory(:binary)
+          {decode.(body, 1_000_000), :erlang.memory(:binary) - before}
+        end)
+
+      {result, growth} = Task.await(task, 10_000)
+      assert result == :error
+      assert growth < 64 * 1024 * 1024
+    end
   end
 
   # ---------------------------------------------------------------------------
@@ -173,6 +235,7 @@ defmodule ABSmartly.ContextFetchCompressionTest do
   defp start_server do
     test_pid = self()
     {:ok, response} = Agent.start_link(fn -> {nil, "{}"} end)
+    {:ok, failures} = Agent.start_link(fn -> 0 end)
 
     {:ok, listen} =
       :gen_tcp.listen(0, [
@@ -184,33 +247,40 @@ defmodule ABSmartly.ContextFetchCompressionTest do
       ])
 
     {:ok, port} = :inet.port(listen)
-    spawn_link(fn -> accept_loop(listen, test_pid, response) end)
-    {:ok, %{listen: listen, port: port, response: response}}
+    server = %{listen: listen, port: port, response: response, failures: failures}
+    spawn_link(fn -> accept_loop(listen, test_pid, server) end)
+    {:ok, server}
   end
 
-  defp accept_loop(listen, test_pid, response) do
+  defp accept_loop(listen, test_pid, server) do
     case :gen_tcp.accept(listen) do
       {:ok, socket} ->
-        handle_connection(socket, test_pid, response)
-        accept_loop(listen, test_pid, response)
+        handle_connection(socket, test_pid, server)
+        accept_loop(listen, test_pid, server)
 
       {:error, _} ->
         :ok
     end
   end
 
-  defp handle_connection(socket, test_pid, response) do
+  # Answers 503 (plain text) while the failure count is above zero.
+  defp handle_connection(socket, test_pid, server) do
     request = read_request(socket, "")
     send(test_pid, {:request, request})
+    fail? = Agent.get_and_update(server.failures, &{&1 > 0, max(&1 - 1, 0)})
 
-    {coding, body} =
-      if request.method == "GET", do: Agent.get(response, & &1), else: {nil, "{}"}
+    {status, coding, body} =
+      cond do
+        fail? -> {"503 Service Unavailable", nil, "unavailable"}
+        request.method == "GET" -> Tuple.insert_at(Agent.get(server.response, & &1), 0, "200 OK")
+        true -> {"200 OK", nil, "{}"}
+      end
 
     encoding_header = if coding, do: "Content-Encoding: #{coding}\r\n", else: ""
 
     :gen_tcp.send(
       socket,
-      "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n" <>
+      "HTTP/1.1 #{status}\r\nContent-Type: application/json\r\n" <>
         encoding_header <>
         "Content-Length: #{byte_size(body)}\r\nConnection: close\r\n\r\n" <> body
     )

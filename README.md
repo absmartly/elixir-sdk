@@ -590,9 +590,9 @@ end
 
 ### Compressed context fetches
 
-#### Fixed
+#### Changed
 
-- **The context fetch now asks for a compressed response.** The context GET (on creation and refresh) sends `Accept-Encoding: gzip`, or `br, gzip` when the optional `brotli` package is installed, and decodes the response by its `Content-Encoding`. A response without `Content-Encoding` is used as before.
+- **The context fetch asks for a compressed response.** The context GET (on creation and refresh) sends `Accept-Encoding: gzip`, or `br, gzip` when the optional `brotli` package is installed, and decodes the response by its `Content-Encoding`. A response without `Content-Encoding` is used as before.
 
 ### Switchback experiments are served
 

@@ -8,14 +8,7 @@ defmodule ABSmartly.HTTP.Client do
 
   @default_timeout 30_000
 
-  # A context body is decoded to at most this many bytes, so a small
-  # compressed body cannot expand without bound in memory (hackney's default
-  # maximum body size).
-  @max_decoded_size 512 * 1024 * 1024
-
-  # brotli is an optional dependency: br is requested and decoded only when the
-  # application includes it.
-  @compile {:no_warn_undefined, [:brotli_decoder]}
+  alias ABSmartly.HTTP.ContentDecoding
 
   # "<name>/<version>", e.g. "absmartly-elixir-sdk/1.1.0", so the collector can
   # report which SDK and version sent each request. The version is the one in
@@ -48,7 +41,7 @@ defmodule ABSmartly.HTTP.Client do
 
     headers =
       build_headers(api_key, application, environment, application_version) ++
-        [{"Accept-Encoding", accept_encoding(brotli_available?())}]
+        [{"Accept-Encoding", ContentDecoding.accept_encoding()}]
 
     query_params = %{
       "application" => application,
@@ -61,7 +54,7 @@ defmodule ABSmartly.HTTP.Client do
       HTTPoison.get(full_url, headers, request_options(timeout))
     end
 
-    case with_retry(request_fn, retries, 0, &decode_content/1) do
+    case with_retry(request_fn, retries, 0, &ContentDecoding.decode/1) do
       {:ok, body} ->
         case ABSmartly.Switchback.Json.decode(body) do
           {:ok, data} -> {:ok, data}
@@ -70,101 +63,6 @@ defmodule ABSmartly.HTTP.Client do
 
       error ->
         error
-    end
-  end
-
-  @doc false
-  # The context GET's Accept-Encoding: br is listed only when its decoder is
-  # available.
-  def accept_encoding(true = _brotli?), do: "br, gzip"
-  def accept_encoding(false), do: "gzip"
-
-  @doc false
-  def brotli_available?, do: Code.ensure_loaded?(:brotli_nif)
-
-  # Decodes a context response by its Content-Encoding. A body without one, or
-  # with `identity` or a coding the SDK does not decode, is used as it is, as
-  # before; a gzip or br body that cannot be decoded is reported as an invalid
-  # response, as an undecodable body was before.
-  defp decode_content(%HTTPoison.Response{headers: headers, body: body}) do
-    codings =
-      for {name, value} <- headers,
-          String.downcase(name) == "content-encoding",
-          coding <- String.split(value, ","),
-          coding = coding |> String.trim() |> String.downcase(),
-          coding not in ["", "identity"],
-          do: coding
-
-    # Codings are listed in the order they were applied, so undo them last first.
-    Enum.reduce_while(Enum.reverse(codings), {:ok, body}, fn coding, {:ok, data} ->
-      case decode_coding(coding, data) do
-        {:ok, decoded} -> {:cont, {:ok, decoded}}
-        :error -> {:halt, {:error, "Invalid JSON response"}}
-      end
-    end)
-  end
-
-  defp decode_coding(coding, data) when coding in ["gzip", "x-gzip"], do: gunzip(data)
-
-  defp decode_coding("br", data),
-    do: if(brotli_available?(), do: unbrotli(data), else: {:ok, data})
-
-  defp decode_coding(_coding, data), do: {:ok, data}
-
-  @doc false
-  def gunzip(data, max \\ @max_decoded_size) do
-    z = :zlib.open()
-
-    try do
-      :ok = :zlib.inflateInit(z, 31)
-      inflate(z, :zlib.safeInflate(z, data), [], 0, max)
-    rescue
-      ErlangError -> :error
-    after
-      :zlib.close(z)
-    end
-  end
-
-  defp inflate(z, {status, chunk}, acc, size, max) do
-    size = size + IO.iodata_length(chunk)
-
-    cond do
-      size > max -> :error
-      status == :continue -> inflate(z, :zlib.safeInflate(z, []), [acc | chunk], size, max)
-      :zlib.inflateEnd(z) == :ok -> {:ok, IO.iodata_to_binary([acc | chunk])}
-    end
-  end
-
-  @doc false
-  # The decoder takes the body in slices, so the output is checked against
-  # `max` as it grows.
-  def unbrotli(data, max \\ @max_decoded_size) do
-    unbrotli(:brotli_decoder.new(), data, [], 0, max)
-  rescue
-    ErlangError -> :error
-  end
-
-  @brotli_slice 16 * 1024
-
-  defp unbrotli(decoder, data, acc, size, max) do
-    {slice, rest} =
-      if byte_size(data) > @brotli_slice,
-        do: :erlang.split_binary(data, @brotli_slice),
-        else: {data, <<>>}
-
-    case :brotli_decoder.stream(decoder, slice) do
-      {status, out} when status in [:ok, :more] ->
-        size = size + byte_size(out)
-
-        cond do
-          size > max -> :error
-          status == :ok and rest == <<>> -> {:ok, IO.iodata_to_binary([acc | out])}
-          status == :more and rest != <<>> -> unbrotli(decoder, rest, [acc | out], size, max)
-          true -> :error
-        end
-
-      _error ->
-        :error
     end
   end
 
