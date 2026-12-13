@@ -1,10 +1,5 @@
 defmodule ABSmartly.ContextFetchCompressionTest do
-  @moduledoc """
-  Cross-SDK capabilities `contextFetchCompression` and `contextFetchBrotli`.
-
-  The server is a `:gen_tcp` HTTP/1.1 loopback server that records each
-  request and serves the context body in the encoding the test asks for.
-  """
+  @moduledoc false
   use ExUnit.Case, async: false
 
   alias ABSmartly.{Context, SDK}
@@ -80,7 +75,6 @@ defmodule ABSmartly.ContextFetchCompressionTest do
     setup :without_brotli
 
     test "the context GET requests gzip only, and a gzip body is decoded", %{server: server} do
-      refute ContentDecoding.brotli_available?()
       serve(server, "exp_gzip_only", "gzip")
       {:ok, ctx} = SDK.create_context(sdk(server), %{"session_id" => "u1"})
       assert experiments(ctx) == ["exp_gzip_only"]
@@ -198,21 +192,35 @@ defmodule ABSmartly.ContextFetchCompressionTest do
     end
   end
 
-  test "gzip and br bodies are decoded up to a bound, by default 512 MiB" do
-    body = String.duplicate("{}", 50_000)
-
+  test "the decoded-size limit is 512 MiB by default" do
     assert ContentDecoding.max_decoded_size() == 512 * 1024 * 1024
-    assert ContentDecoding.gunzip(:zlib.gzip(body)) == {:ok, body}
-    assert ContentDecoding.gunzip(:zlib.gzip(body), 100_000) == {:ok, body}
-    assert ContentDecoding.gunzip(:zlib.gzip(body), 99_999) == :error
-    assert ContentDecoding.unbrotli(encode(body, "br")) == {:ok, body}
-    assert ContentDecoding.unbrotli(encode(body, "br"), 100_000) == {:ok, body}
-    assert ContentDecoding.unbrotli(encode(body, "br"), 99_999) == :error
+  end
+
+  # Decoding a response uses max_decoded_size/0: a body of exactly the limit
+  # loads, one byte more fails.
+  for coding <- ["gzip", "br"] do
+    @coding coding
+    test "a #{coding} context body is decoded up to the configured limit" do
+      Application.put_env(:absmartly, :max_decoded_size, 100_000)
+      on_exit(fn -> Application.delete_env(:absmartly, :max_decoded_size) end)
+
+      for {size, expected} <- [{100_000, :ok}, {100_001, :error}] do
+        body = String.duplicate("x", size)
+
+        response = %HTTPoison.Response{
+          headers: [{"Content-Encoding", @coding}],
+          body: encode(body, @coding)
+        }
+
+        assert elem(ContentDecoding.decode(response), 0) == expected, "#{size} bytes"
+      end
+    end
   end
 
   test "every member of a multi-member gzip body is decoded" do
-    assert ContentDecoding.gunzip(:zlib.gzip(~s({"experiments":)) <> :zlib.gzip("[]}")) ==
-             {:ok, ~s({"experiments":[]})}
+    body = :zlib.gzip(~s({"experiments":)) <> :zlib.gzip("[]}")
+    response = %HTTPoison.Response{headers: [{"Content-Encoding", "gzip"}], body: body}
+    assert ContentDecoding.decode(response) == {:ok, ~s({"experiments":[]})}
   end
 
   # Below 0.3.4 the bundled decoder has an out-of-bounds write
@@ -230,14 +238,35 @@ defmodule ABSmartly.ContextFetchCompressionTest do
   test "a br body whose output spans several decoder buffers is decoded" do
     body = :crypto.strong_rand_bytes(6_000_000) |> Base.encode64()
     compressed = encode(body, "br")
-    assert ContentDecoding.unbrotli(compressed) == {:ok, body}
+    max = ContentDecoding.max_decoded_size()
+    assert ContentDecoding.unbrotli(compressed, max) == {:ok, body}
 
-    assert ContentDecoding.unbrotli(binary_part(compressed, 0, byte_size(compressed) - 10)) ==
+    assert ContentDecoding.unbrotli(binary_part(compressed, 0, byte_size(compressed) - 10), max) ==
              :error
   end
 
-  # 3 KiB of br (encoded by the reference brotli library) that expands to 2 GiB.
-  test "a br bomb stops at the bound without expanding in memory" do
+  # The NIF reports no unread input once a stream ends.
+  for {label, tail} <- [{"trailing bytes", "junk"}, {"a second stream", :second}] do
+    @tail tail
+    test "a br body with #{label} after a complete stream fails, and refresh keeps the context",
+         %{server: server} do
+      serve(server, "exp_old", "br")
+      {:ok, ctx} = SDK.create_context(sdk(server), %{"session_id" => "u1"})
+
+      stream = encode(context_body("exp_new"), "br")
+      tail = if @tail == :second, do: stream, else: @tail
+      serve(server, nil, "br", stream <> tail)
+
+      assert {:error, _} = Context.refresh(ctx)
+      assert experiments(ctx) == ["exp_old"]
+      GenServer.stop(ctx)
+    end
+  end
+
+  # The bombs expand to 2 GiB (br, encoded by the reference brotli library)
+  # and 64 MiB (gzip). The decoding process is killed if its heap, binaries
+  # included, ever reaches ~16 MiB, so the bound must hold while decoding.
+  test "a br or gzip bomb stops at the bound without expanding in memory" do
     bomb = File.read!(Path.expand("../fixtures/br_bomb_2gib.br", __DIR__))
     gzip_bomb = :zlib.gzip(:binary.copy(<<0>>, 64 * 1024 * 1024))
 
@@ -245,16 +274,19 @@ defmodule ABSmartly.ContextFetchCompressionTest do
           {&ContentDecoding.unbrotli/2, bomb},
           {&ContentDecoding.gunzip/2, gzip_bomb}
         ] do
-      task =
-        Task.async(fn ->
-          :erlang.garbage_collect()
-          before = :erlang.memory(:binary)
-          {decode.(body, 1_000_000), :erlang.memory(:binary) - before}
+      {_pid, ref} =
+        spawn_monitor(fn ->
+          Process.flag(:max_heap_size, %{
+            size: 2_000_000,
+            kill: true,
+            error_logger: false,
+            include_shared_binaries: true
+          })
+
+          exit({:decoded, decode.(body, 1_000_000)})
         end)
 
-      {result, growth} = Task.await(task, 10_000)
-      assert result == :error
-      assert growth < 64 * 1024 * 1024
+      assert_receive {:DOWN, ^ref, :process, _, {:decoded, :error}}, 10_000
     end
   end
 
@@ -268,32 +300,15 @@ defmodule ABSmartly.ContextFetchCompressionTest do
     attempts = :counters.new(1, [])
     :persistent_term.put(:absmartly_test_load_attempts, attempts)
 
-    source = ~c"""
+    file = Path.join(dir, "absmartly_test_failing_nif.erl")
+
+    File.write!(file, """
     -module(absmartly_test_failing_nif).
     -on_load(init/0).
     init() -> counters:add(persistent_term:get(absmartly_test_load_attempts), 1, 1), error.
-    """
+    """)
 
-    {:ok, tokens, _} = :erl_scan.string(source)
-
-    forms =
-      tokens
-      |> Enum.chunk_while(
-        [],
-        fn
-          {:dot, _} = dot, acc -> {:cont, Enum.reverse([dot | acc]), []}
-          token, acc -> {:cont, [token | acc]}
-        end,
-        fn acc -> {:cont, acc} end
-      )
-      |> Enum.reject(&(&1 == []))
-      |> Enum.map(fn form ->
-        {:ok, parsed} = :erl_parse.parse_form(form)
-        parsed
-      end)
-
-    {:ok, module, beam} = :compile.forms(forms)
-    File.write!(Path.join(dir, "#{module}.beam"), beam)
+    {:ok, module} = :compile.file(String.to_charlist(file), outdir: String.to_charlist(dir))
     :code.add_patha(String.to_charlist(dir))
     Application.put_env(:absmartly, :brotli_nif, module)
 
@@ -317,7 +332,6 @@ defmodule ABSmartly.ContextFetchCompressionTest do
 
     assert :counters.get(attempts, 1) == 1
 
-    # Later calls read the remembered result without taking the lock.
     :global.set_lock({{ContentDecoding, module}, self()}, [node()])
 
     try do

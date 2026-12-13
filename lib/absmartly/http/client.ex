@@ -136,7 +136,6 @@ defmodule ABSmartly.HTTP.Client do
     ]
   end
 
-  # A 2xx returns the whole response, so the caller can read its headers.
   defp with_retry(request_fn, max_retries, attempt \\ 0)
 
   defp with_retry(request_fn, max_retries, attempt) when max_retries > 10 do

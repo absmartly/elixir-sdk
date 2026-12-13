@@ -8,17 +8,15 @@ defmodule ABSmartly.HTTP.ContentDecoding do
 
   @compile {:no_warn_undefined, [:brotli_nif]}
 
-  def max_decoded_size, do: @max_decoded_size
+  # The :max_decoded_size setting lets tests use a small limit.
+  def max_decoded_size, do: Application.get_env(:absmartly, :max_decoded_size, @max_decoded_size)
 
-  def accept_encoding, do: accept_encoding(brotli_available?())
-
-  def accept_encoding(true = _brotli?), do: "br, gzip"
-  def accept_encoding(false), do: "gzip"
+  def accept_encoding, do: if(brotli_available?(), do: "br, gzip", else: "gzip")
 
   # Loaded once, under a lock so concurrent first fetches do not each retry
   # it: a NIF that fails to load logs a warning on every attempt. The
   # :brotli_nif setting lets tests stand in another module.
-  def brotli_available? do
+  defp brotli_available? do
     module = Application.get_env(:absmartly, :brotli_nif, :brotli_nif)
     key = {__MODULE__, module}
 
@@ -63,16 +61,17 @@ defmodule ABSmartly.HTTP.ContentDecoding do
     end)
   end
 
-  defp decode_coding(coding, data) when coding in ["gzip", "x-gzip"], do: gunzip(data)
+  defp decode_coding(coding, data) when coding in ["gzip", "x-gzip"],
+    do: gunzip(data, max_decoded_size())
 
   defp decode_coding("br", data),
-    do: if(brotli_available?(), do: unbrotli(data), else: {:ok, data})
+    do: if(brotli_available?(), do: unbrotli(data, max_decoded_size()), else: {:ok, data})
 
   defp decode_coding(_coding, data), do: {:ok, data}
 
   # Every gzip member is decoded, as `:zlib.gunzip/1` does; bytes after the
   # last member, or a missing trailer, fail.
-  def gunzip(data, max \\ @max_decoded_size) do
+  def gunzip(data, max) do
     z = :zlib.open()
 
     try do
@@ -97,26 +96,40 @@ defmodule ABSmartly.HTTP.ContentDecoding do
 
   # Drives the decoder NIF directly: it decodes into its own window-sized
   # buffer and stops when that is full, so each output chunk is checked
-  # against `max` as it is taken.
-  def unbrotli(data, max \\ @max_decoded_size) do
-    unbrotli(:brotli_nif.decoder_create(), data, [], 0, max)
+  # against `max` as it is taken. The NIF does not report input left unread
+  # once the stream ends, so the last byte is fed on its own: a stream that
+  # ends before it leaves bytes unread.
+  def unbrotli(data, max) when byte_size(data) > 0 do
+    decoder = :brotli_nif.decoder_create()
+    {head, last} = :erlang.split_binary(data, byte_size(data) - 1)
+
+    with {:more_input, acc, size} <- stream(decoder, head, [], 0, max),
+         {:ok, acc, _size} <- stream(decoder, last, acc, size, max) do
+      {:ok, IO.iodata_to_binary(acc)}
+    else
+      _ -> :error
+    end
   rescue
     ErlangError -> :error
   end
 
-  defp unbrotli(decoder, data, acc, size, max) do
+  def unbrotli(_data, _max), do: :error
+
+  defp stream(decoder, data, acc, size, max) do
     status = :brotli_nif.decoder_decompress_stream(decoder, data)
 
     with {:ok, acc, size} <- take_output(decoder, acc, size, max) do
       case status do
         :ok ->
-          {:ok, IO.iodata_to_binary(acc)}
+          {:ok, acc, size}
+
+        {:more_input, 0} ->
+          {:more_input, acc, size}
 
         {:more_output, left} ->
-          unbrotli(decoder, binary_part(data, byte_size(data) - left, left), acc, size, max)
+          stream(decoder, binary_part(data, byte_size(data) - left, left), acc, size, max)
 
-        # The whole body was given, so a decoder still wanting input is a truncated body.
-        _more_input_or_error ->
+        _error ->
           :error
       end
     end
