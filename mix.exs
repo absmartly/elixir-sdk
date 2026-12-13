@@ -31,8 +31,7 @@ defmodule ABSmartly.MixProject do
       {:jason, "~> 1.4"},
       {:httpoison, "~> 3.0"},
       {:murmur, "~> 2.0"},
-      # 0.3.3 is the first whose decoder reports output it has not yet returned.
-      {:brotli, "~> 0.3.3", optional: true},
+      {:brotli, "~> 0.3.4", optional: true},
       {:ex_doc, "~> 0.30", only: :dev, runtime: false}
     ]
   end

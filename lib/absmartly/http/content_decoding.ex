@@ -45,7 +45,6 @@ defmodule ABSmartly.HTTP.ContentDecoding do
     end
   end
 
-  # Codings the SDK does not decode leave the body as it is, as in 1.1.0.
   def decode(%HTTPoison.Response{headers: headers, body: body}) do
     codings =
       for {name, value} <- headers,
@@ -55,7 +54,7 @@ defmodule ABSmartly.HTTP.ContentDecoding do
           coding not in ["", "identity"],
           do: coding
 
-    # Codings are listed in the order they were applied, so undo them last first.
+    # Listed in the order applied, so undone last first.
     Enum.reduce_while(Enum.reverse(codings), {:ok, body}, fn coding, {:ok, data} ->
       case decode_coding(coding, data) do
         {:ok, decoded} -> {:cont, {:ok, decoded}}

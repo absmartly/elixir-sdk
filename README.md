@@ -27,7 +27,7 @@ mix deps.get
 The context fetch asks for a gzip-compressed response and decodes it. To have it ask for Brotli (`br`) too, also add the optional [`brotli`](https://hex.pm/packages/brotli) package (a NIF built with a C compiler at `mix deps.compile`):
 
 ```elixir
-{:brotli, "~> 0.3.3"}
+{:brotli, "~> 0.3.4"}
 ```
 
 ## Getting Started

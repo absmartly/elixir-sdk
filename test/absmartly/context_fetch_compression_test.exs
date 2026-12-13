@@ -142,11 +142,16 @@ defmodule ABSmartly.ContextFetchCompressionTest do
     end
   end
 
-  test "Content-Encoding is matched case-insensitively", %{server: server} do
-    serve(server, "exp_upper", "GZIP", :zlib.gzip(context_body("exp_upper")))
-    {:ok, ctx} = SDK.create_context(sdk(server), %{"session_id" => "u1"})
-    assert experiments(ctx) == ["exp_upper"]
-    GenServer.stop(ctx)
+  for header <- ["content-encoding", "CONTENT-ENCODING"] do
+    @header header
+    test "the #{header} header and its value are matched case-insensitively",
+         %{server: server} do
+      serve(server, nil, nil, :zlib.gzip(context_body("exp_case")))
+      Agent.update(server.response, fn {_, body} -> {{@header, "GZIP"}, body} end)
+      {:ok, ctx} = SDK.create_context(sdk(server), %{"session_id" => "u1"})
+      assert experiments(ctx) == ["exp_case"]
+      GenServer.stop(ctx)
+    end
   end
 
   test "a coding the SDK does not decode leaves the body as in 1.1.0", %{server: server} do
@@ -163,8 +168,6 @@ defmodule ABSmartly.ContextFetchCompressionTest do
     GenServer.stop(ctx)
   end
 
-  # Valid JSON labelled gzip is not gzip: the decoder, not the JSON parser,
-  # rejects it.
   test "plain JSON labelled gzip fails the context fetch", %{server: server} do
     serve(server, nil, "gzip", context_body("exp_plain_labelled_gzip"))
 
@@ -212,13 +215,14 @@ defmodule ABSmartly.ContextFetchCompressionTest do
              {:ok, ~s({"experiments":[]})}
   end
 
-  # brotli 0.3.2's decoder reports :ok while it still holds output, which cuts
-  # a body over 4 MiB short; applications resolve their own version.
-  test "the optional brotli requirement excludes 0.3.2" do
+  # Below 0.3.4 the bundled decoder has an out-of-bounds write
+  # (EEF-CVE-2026-111497); 0.3.2 also decodes a body over 4 MiB short.
+  test "the optional brotli requirement starts at 0.3.4" do
     {_, requirement, opts} = List.keyfind(Mix.Project.config()[:deps], :brotli, 0)
     assert opts[:optional]
     refute Version.match?("0.3.2", requirement)
-    assert Version.match?("0.3.3", requirement)
+    refute Version.match?("0.3.3", requirement)
+    assert Version.match?("0.3.4", requirement)
     assert Version.match?(to_string(Application.spec(:brotli, :vsn)), requirement)
   end
 
@@ -312,12 +316,16 @@ defmodule ABSmartly.ContextFetchCompressionTest do
     end)
 
     assert :counters.get(attempts, 1) == 1
-  end
 
-  # ---------------------------------------------------------------------------
-  # Loopback HTTP/1.1 server: records each request, serves the configured
-  # context body to GETs and `{}` to anything else.
-  # ---------------------------------------------------------------------------
+    # Later calls read the remembered result without taking the lock.
+    :global.set_lock({{ContentDecoding, module}, self()}, [node()])
+
+    try do
+      assert Task.await(Task.async(&ContentDecoding.accept_encoding/0), 1_000) == "gzip"
+    after
+      :global.del_lock({{ContentDecoding, module}, self()}, [node()])
+    end
+  end
 
   defp start_server do
     test_pid = self()
@@ -350,7 +358,6 @@ defmodule ABSmartly.ContextFetchCompressionTest do
     end
   end
 
-  # Answers 503 (plain text) while the failure count is above zero.
   defp handle_connection(socket, test_pid, server) do
     request = read_request(socket, "")
     send(test_pid, {:request, request})
@@ -363,7 +370,12 @@ defmodule ABSmartly.ContextFetchCompressionTest do
         true -> {"200 OK", nil, "{}"}
       end
 
-    encoding_header = if coding, do: "Content-Encoding: #{coding}\r\n", else: ""
+    encoding_header =
+      case coding do
+        nil -> ""
+        {name, value} -> "#{name}: #{value}\r\n"
+        value -> "Content-Encoding: #{value}\r\n"
+      end
 
     :gen_tcp.send(
       socket,
