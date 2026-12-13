@@ -39,7 +39,6 @@ defmodule ABSmartly.ContextFetchCompressionTest do
 
   defp encode(body, "br, gzip"), do: body |> encode("br") |> encode("gzip")
 
-  # Only tests that take `server` start the loopback server.
   setup context do
     if context[:server] != false do
       {:ok, server} = start_server()
