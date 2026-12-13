@@ -39,10 +39,15 @@ defmodule ABSmartly.ContextFetchCompressionTest do
 
   defp encode(body, "br, gzip"), do: body |> encode("br") |> encode("gzip")
 
-  setup do
-    {:ok, server} = start_server()
-    on_exit(fn -> :gen_tcp.close(server.listen) end)
-    {:ok, server: server}
+  # Only tests that take `server` start the loopback server.
+  setup context do
+    if context[:server] != false do
+      {:ok, server} = start_server()
+      on_exit(fn -> :gen_tcp.close(server.listen) end)
+      {:ok, server: server}
+    else
+      :ok
+    end
   end
 
   defp sdk(server, retries \\ 0) do
@@ -192,6 +197,7 @@ defmodule ABSmartly.ContextFetchCompressionTest do
     end
   end
 
+  @tag server: false
   test "the decoded-size limit is 512 MiB by default" do
     assert ContentDecoding.max_decoded_size() == 512 * 1024 * 1024
   end
@@ -201,6 +207,7 @@ defmodule ABSmartly.ContextFetchCompressionTest do
   # erl-brotli's encoder drops data on long repetitive input.
   for coding <- ["gzip", "x-gzip", "br"] do
     @coding coding
+    @tag server: false
     test "a #{coding} context body above 16 MiB decodes under the default limit" do
       refute Application.get_env(:absmartly, :max_decoded_size)
       body = :binary.copy("{}", 8 * 1024 * 1024 + 1)
@@ -217,6 +224,7 @@ defmodule ABSmartly.ContextFetchCompressionTest do
 
   for coding <- ["gzip", "br"] do
     @coding coding
+    @tag server: false
     test "a #{coding} context body is decoded up to the configured limit" do
       Application.put_env(:absmartly, :max_decoded_size, 100_000)
       on_exit(fn -> Application.delete_env(:absmartly, :max_decoded_size) end)
@@ -234,6 +242,7 @@ defmodule ABSmartly.ContextFetchCompressionTest do
     end
   end
 
+  @tag server: false
   test "every member of a multi-member gzip body is decoded" do
     body = :zlib.gzip(~s({"experiments":)) <> :zlib.gzip("[]}")
     response = %HTTPoison.Response{headers: [{"Content-Encoding", "gzip"}], body: body}
@@ -242,6 +251,7 @@ defmodule ABSmartly.ContextFetchCompressionTest do
 
   # Below 0.3.4 the bundled decoder has an out-of-bounds write
   # (EEF-CVE-2026-111497); 0.3.2 also decodes a body over 4 MiB short.
+  @tag server: false
   test "the optional brotli requirement starts at 0.3.4" do
     {_, requirement, opts} = List.keyfind(Mix.Project.config()[:deps], :brotli, 0)
     assert opts[:optional]
@@ -251,7 +261,7 @@ defmodule ABSmartly.ContextFetchCompressionTest do
     assert Version.match?(to_string(Application.spec(:brotli, :vsn)), requirement)
   end
 
-  # This body's output fills the decoder's output buffer several times.
+  @tag server: false
   test "a br body whose output spans several decoder buffers is decoded" do
     body = :crypto.strong_rand_bytes(6_000_000) |> Base.encode64()
     compressed = encode(body, "br")
@@ -283,6 +293,7 @@ defmodule ABSmartly.ContextFetchCompressionTest do
   # and 64 MiB (gzip). OTP checks the heap cap (binaries included, ~16 MiB)
   # at each garbage collection and kills the process past it, so a decoder
   # that expands in full before checking the bound fails.
+  @tag server: false
   test "a br or gzip bomb stops at the bound without expanding in memory" do
     bomb = File.read!(Path.expand("../fixtures/br_bomb_2gib.br", __DIR__))
     gzip_bomb = :zlib.gzip(:binary.copy(<<0>>, 64 * 1024 * 1024))
@@ -309,6 +320,7 @@ defmodule ABSmartly.ContextFetchCompressionTest do
 
   # A brotli NIF that cannot load logs a warning on every load attempt, so the
   # SDK tries it once, even when the first fetches run concurrently.
+  @tag server: false
   test "a brotli NIF that fails to load is tried once" do
     dir =
       Path.join(System.tmp_dir!(), "absmartly_failing_nif_#{System.unique_integer([:positive])}")
