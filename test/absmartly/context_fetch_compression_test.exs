@@ -196,8 +196,25 @@ defmodule ABSmartly.ContextFetchCompressionTest do
     assert ContentDecoding.max_decoded_size() == 512 * 1024 * 1024
   end
 
-  # Decoding a response uses max_decoded_size/0: a body of exactly the limit
-  # loads, one byte more fails.
+  # With no override, a 16 MiB body (well above any smaller default a decoder
+  # might use) decodes in full. The br fixture is from the reference encoder:
+  # erl-brotli's encoder drops data on long repetitive input.
+  for coding <- ["gzip", "x-gzip", "br"] do
+    @coding coding
+    test "a #{coding} context body above 16 MiB decodes under the default limit" do
+      refute Application.get_env(:absmartly, :max_decoded_size)
+      body = :binary.copy("{}", 8 * 1024 * 1024 + 1)
+
+      encoded =
+        if @coding == "br",
+          do: File.read!(Path.expand("../fixtures/br_16mib.br", __DIR__)),
+          else: :zlib.gzip(body)
+
+      response = %HTTPoison.Response{headers: [{"Content-Encoding", @coding}], body: encoded}
+      assert ContentDecoding.decode(response) == {:ok, body}
+    end
+  end
+
   for coding <- ["gzip", "br"] do
     @coding coding
     test "a #{coding} context body is decoded up to the configured limit" do
@@ -234,7 +251,7 @@ defmodule ABSmartly.ContextFetchCompressionTest do
     assert Version.match?(to_string(Application.spec(:brotli, :vsn)), requirement)
   end
 
-  # The decoder returns at most 4 MiB at a time.
+  # This body's output fills the decoder's output buffer several times.
   test "a br body whose output spans several decoder buffers is decoded" do
     body = :crypto.strong_rand_bytes(6_000_000) |> Base.encode64()
     compressed = encode(body, "br")
@@ -245,7 +262,6 @@ defmodule ABSmartly.ContextFetchCompressionTest do
              :error
   end
 
-  # The NIF reports no unread input once a stream ends.
   for {label, tail} <- [{"trailing bytes", "junk"}, {"a second stream", :second}] do
     @tail tail
     test "a br body with #{label} after a complete stream fails, and refresh keeps the context",
@@ -264,8 +280,9 @@ defmodule ABSmartly.ContextFetchCompressionTest do
   end
 
   # The bombs expand to 2 GiB (br, encoded by the reference brotli library)
-  # and 64 MiB (gzip). The decoding process is killed if its heap, binaries
-  # included, ever reaches ~16 MiB, so the bound must hold while decoding.
+  # and 64 MiB (gzip). OTP checks the heap cap (binaries included, ~16 MiB)
+  # at each garbage collection and kills the process past it, so a decoder
+  # that expands in full before checking the bound fails.
   test "a br or gzip bomb stops at the bound without expanding in memory" do
     bomb = File.read!(Path.expand("../fixtures/br_bomb_2gib.br", __DIR__))
     gzip_bomb = :zlib.gzip(:binary.copy(<<0>>, 64 * 1024 * 1024))
