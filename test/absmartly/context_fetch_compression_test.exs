@@ -1,10 +1,6 @@
 defmodule ABSmartly.ContextFetchCompressionTest do
   @moduledoc """
-  The context GET asks for compressed bodies and decodes them (cross-SDK
-  capabilities `contextFetchCompression` and `contextFetchBrotli`): it sends
-  `Accept-Encoding: br, gzip` (`gzip` alone without the optional `brotli`
-  dependency) and decodes the body by its `Content-Encoding`, on creation and
-  on refresh. A body without `Content-Encoding` is used as it is.
+  Cross-SDK capabilities `contextFetchCompression` and `contextFetchBrotli`.
 
   The server is a `:gen_tcp` HTTP/1.1 loopback server that records each
   request and serves the context body in the encoding the test asks for.
@@ -67,8 +63,6 @@ defmodule ABSmartly.ContextFetchCompressionTest do
     sdk
   end
 
-  # Serves `name`'s context in `coding` (the Content-Encoding header value, or
-  # nil for none) to the next GET.
   defp serve(server, name, coding, body \\ nil) do
     Agent.update(server.response, fn _ -> {coding, body || encode(context_body(name), coding)} end)
   end
@@ -77,12 +71,6 @@ defmodule ABSmartly.ContextFetchCompressionTest do
 
   defp accept_encoding(request), do: header(request, "accept-encoding")
 
-  test "the context GET requests gzip and br" do
-    assert ContentDecoding.brotli_available?()
-    assert ContentDecoding.accept_encoding() == "br, gzip"
-  end
-
-  # The application does not include the optional brotli package.
   defp without_brotli(_context) do
     Application.put_env(:absmartly, :brotli_nif, :absmartly_test_no_brotli_nif)
     on_exit(fn -> Application.delete_env(:absmartly, :brotli_nif) end)
@@ -101,9 +89,7 @@ defmodule ABSmartly.ContextFetchCompressionTest do
       GenServer.stop(ctx)
     end
 
-    # As in 1.1.0: a coding the SDK cannot decode leaves the body as it is,
-    # so plain JSON labelled br still loads.
-    test "a br body is used as it is", %{server: server} do
+    test "plain JSON labelled br loads as in 1.1.0", %{server: server} do
       serve(server, "exp_br_label", "br", context_body("exp_br_label"))
       {:ok, ctx} = SDK.create_context(sdk(server), %{"session_id" => "u1"})
       assert experiments(ctx) == ["exp_br_label"]
@@ -126,7 +112,6 @@ defmodule ABSmartly.ContextFetchCompressionTest do
     refute List.keymember?(request.headers, "accept-encoding", 0)
   end
 
-  # A retried fetch decodes the response that finally succeeds.
   test "a gzip body is decoded after a retried server error", %{server: server} do
     serve(server, "exp_retried", "gzip")
     Agent.update(server.failures, fn _ -> 1 end)
@@ -164,9 +149,7 @@ defmodule ABSmartly.ContextFetchCompressionTest do
     GenServer.stop(ctx)
   end
 
-  # As in 1.1.0, a body labelled with a coding the SDK does not decode is
-  # used as it is.
-  test "a coding the SDK does not decode leaves the body as it is", %{server: server} do
+  test "a coding the SDK does not decode leaves the body as in 1.1.0", %{server: server} do
     serve(server, "exp_unknown", "utf-8", context_body("exp_unknown"))
     {:ok, ctx} = SDK.create_context(sdk(server), %{"session_id" => "u1"})
     assert experiments(ctx) == ["exp_unknown"]
@@ -180,8 +163,15 @@ defmodule ABSmartly.ContextFetchCompressionTest do
     GenServer.stop(ctx)
   end
 
-  # Undecodable bodies fail as an undecodable body did before: the same
-  # error as invalid JSON.
+  # Valid JSON labelled gzip is not gzip: the decoder, not the JSON parser,
+  # rejects it.
+  test "plain JSON labelled gzip fails the context fetch", %{server: server} do
+    serve(server, nil, "gzip", context_body("exp_plain_labelled_gzip"))
+
+    assert SDK.create_context(sdk(server), %{"session_id" => "u1"}) ==
+             {:error, "Invalid JSON response"}
+  end
+
   for {label, coding, body} <- [
         {"a corrupt gzip body", "gzip", "not gzip"},
         {"a truncated gzip body", "gzip",
@@ -193,7 +183,11 @@ defmodule ABSmartly.ContextFetchCompressionTest do
       ] do
     @coding coding
     @body body
-    test "#{label} fails the context fetch", %{server: server} do
+    test "#{label} is rejected by the decoder and fails the context fetch",
+         %{server: server} do
+      response = %HTTPoison.Response{headers: [{"Content-Encoding", @coding}], body: @body}
+      assert ContentDecoding.decode(response) == {:error, "Invalid JSON response"}
+
       serve(server, nil, @coding, @body)
 
       assert SDK.create_context(sdk(server), %{"session_id" => "u1"}) ==
@@ -218,8 +212,19 @@ defmodule ABSmartly.ContextFetchCompressionTest do
              {:ok, ~s({"experiments":[]})}
   end
 
+  # brotli 0.3.2's decoder reports :ok while it still holds output, which cuts
+  # a body over 4 MiB short; applications resolve their own version.
+  test "the optional brotli requirement excludes 0.3.2" do
+    {_, requirement, opts} = List.keyfind(Mix.Project.config()[:deps], :brotli, 0)
+    assert opts[:optional]
+    refute Version.match?("0.3.2", requirement)
+    assert Version.match?("0.3.3", requirement)
+    assert Version.match?(to_string(Application.spec(:brotli, :vsn)), requirement)
+  end
+
+  # The decoder returns at most 4 MiB at a time.
   test "a br body whose output spans several decoder buffers is decoded" do
-    body = :crypto.strong_rand_bytes(600_000) |> Base.encode64()
+    body = :crypto.strong_rand_bytes(6_000_000) |> Base.encode64()
     compressed = encode(body, "br")
     assert ContentDecoding.unbrotli(compressed) == {:ok, body}
 
@@ -227,9 +232,7 @@ defmodule ABSmartly.ContextFetchCompressionTest do
              :error
   end
 
-  # 3 KiB of br (encoded by the reference brotli library) that expands to
-  # 2 GiB of zeros: decoding stops at the bound without first producing the
-  # whole output.
+  # 3 KiB of br (encoded by the reference brotli library) that expands to 2 GiB.
   test "a br bomb stops at the bound without expanding in memory" do
     bomb = File.read!(Path.expand("../fixtures/br_bomb_2gib.br", __DIR__))
     gzip_bomb = :zlib.gzip(:binary.copy(<<0>>, 64 * 1024 * 1024))
@@ -249,6 +252,66 @@ defmodule ABSmartly.ContextFetchCompressionTest do
       assert result == :error
       assert growth < 64 * 1024 * 1024
     end
+  end
+
+  # A brotli NIF that cannot load logs a warning on every load attempt, so the
+  # SDK tries it once, even when the first fetches run concurrently.
+  test "a brotli NIF that fails to load is tried once" do
+    dir =
+      Path.join(System.tmp_dir!(), "absmartly_failing_nif_#{System.unique_integer([:positive])}")
+
+    File.mkdir_p!(dir)
+    attempts = :counters.new(1, [])
+    :persistent_term.put(:absmartly_test_load_attempts, attempts)
+
+    source = ~c"""
+    -module(absmartly_test_failing_nif).
+    -on_load(init/0).
+    init() -> counters:add(persistent_term:get(absmartly_test_load_attempts), 1, 1), error.
+    """
+
+    {:ok, tokens, _} = :erl_scan.string(source)
+
+    forms =
+      tokens
+      |> Enum.chunk_while(
+        [],
+        fn
+          {:dot, _} = dot, acc -> {:cont, Enum.reverse([dot | acc]), []}
+          token, acc -> {:cont, [token | acc]}
+        end,
+        fn acc -> {:cont, acc} end
+      )
+      |> Enum.reject(&(&1 == []))
+      |> Enum.map(fn form ->
+        {:ok, parsed} = :erl_parse.parse_form(form)
+        parsed
+      end)
+
+    {:ok, module, beam} = :compile.forms(forms)
+    File.write!(Path.join(dir, "#{module}.beam"), beam)
+    :code.add_patha(String.to_charlist(dir))
+    Application.put_env(:absmartly, :brotli_nif, module)
+
+    on_exit(fn ->
+      Application.delete_env(:absmartly, :brotli_nif)
+      :persistent_term.erase({ContentDecoding, module})
+      :persistent_term.erase(:absmartly_test_load_attempts)
+      :code.del_path(String.to_charlist(dir))
+      File.rm_rf!(dir)
+    end)
+
+    ExUnit.CaptureLog.capture_log(fn ->
+      results =
+        1..16
+        |> Enum.map(fn _ -> Task.async(fn -> ContentDecoding.accept_encoding() end) end)
+        |> Task.await_many()
+
+      assert Enum.uniq(results) == ["gzip"]
+      assert ContentDecoding.accept_encoding() == "gzip"
+    end)
+
+    assert :counters.get(attempts, 1) == 1
   end
 
   # ---------------------------------------------------------------------------

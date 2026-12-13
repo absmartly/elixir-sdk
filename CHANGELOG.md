@@ -15,7 +15,7 @@ The context fetch asks for, and decodes, a compressed response. No public functi
 
 ### Added
 
-- **Optional `brotli` dependency** (`{:brotli, "~> 0.3"}`, [erl-brotli](https://github.com/yjh0502/erl-brotli), BSD-3-Clause, no dependencies of its own). OTP has no Brotli decoder, so `br` is requested only when your application includes it; it is a NIF compiled from C at `mix deps.compile`. Without it, `br` is not requested and nothing else changes.
+- **Optional `brotli` dependency** (`{:brotli, "~> 0.3.3"}`, [erl-brotli](https://github.com/yjh0502/erl-brotli), BSD-3-Clause, no dependencies of its own). OTP has no Brotli decoder, so `br` is requested only when your application includes it; it is a NIF compiled from C at `mix deps.compile`. Without it, `br` is not requested and nothing else changes. 0.3.3 is the minimum: 0.3.2 cuts a body that decodes to more than 4 MiB short.
 
 ### Tests
 

@@ -54,15 +54,12 @@ defmodule ABSmartly.HTTP.Client do
       HTTPoison.get(full_url, headers, request_options(timeout))
     end
 
-    case with_retry(request_fn, retries, 0, &ContentDecoding.decode/1) do
-      {:ok, body} ->
-        case ABSmartly.Switchback.Json.decode(body) do
-          {:ok, data} -> {:ok, data}
-          {:error, _} -> {:error, "Invalid JSON response"}
-        end
-
-      error ->
-        error
+    with {:ok, response} <- with_retry(request_fn, retries),
+         {:ok, body} <- ContentDecoding.decode(response) do
+      case ABSmartly.Switchback.Json.decode(body) do
+        {:ok, data} -> {:ok, data}
+        {:error, _} -> {:error, "Invalid JSON response"}
+      end
     end
   end
 
@@ -89,7 +86,7 @@ defmodule ABSmartly.HTTP.Client do
         end
 
         case with_retry(request_fn, retries) do
-          {:ok, _body} -> :ok
+          {:ok, _response} -> :ok
           error -> error
         end
 
@@ -139,17 +136,18 @@ defmodule ABSmartly.HTTP.Client do
     ]
   end
 
-  defp with_retry(request_fn, max_retries, attempt \\ 0, decode \\ &{:ok, &1.body})
+  # A 2xx returns the whole response, so the caller can read its headers.
+  defp with_retry(request_fn, max_retries, attempt \\ 0)
 
-  defp with_retry(request_fn, max_retries, attempt, decode) when max_retries > 10 do
-    with_retry(request_fn, 10, attempt, decode)
+  defp with_retry(request_fn, max_retries, attempt) when max_retries > 10 do
+    with_retry(request_fn, 10, attempt)
   end
 
-  defp with_retry(request_fn, max_retries, attempt, decode) do
+  defp with_retry(request_fn, max_retries, attempt) do
     case request_fn.() do
       {:ok, %HTTPoison.Response{status_code: status} = response}
       when status >= 200 and status < 300 ->
-        decode.(response)
+        {:ok, response}
 
       {:ok, %HTTPoison.Response{status_code: status}} when status >= 300 and status < 400 ->
         Logger.warning("Redirect received: #{status}")
@@ -160,7 +158,7 @@ defmodule ABSmartly.HTTP.Client do
         {:error, "Client error: #{status}"}
 
       {:ok, %HTTPoison.Response{status_code: status}} when status >= 500 ->
-        retry_or_fail(request_fn, max_retries, attempt, decode, "Server error: #{status}")
+        retry_or_fail(request_fn, max_retries, attempt, "Server error: #{status}")
 
       {:error, %HTTPoison.Error{reason: reason}} ->
         sanitized_reason = sanitize_error(reason)
@@ -169,7 +167,6 @@ defmodule ABSmartly.HTTP.Client do
           request_fn,
           max_retries,
           attempt,
-          decode,
           "Network error: #{inspect(sanitized_reason)}"
         )
     end
@@ -192,7 +189,7 @@ defmodule ABSmartly.HTTP.Client do
     (retries + 1) * 2 * timeout + backoff + 1_000
   end
 
-  defp retry_or_fail(request_fn, max_retries, attempt, decode, error_msg) do
+  defp retry_or_fail(request_fn, max_retries, attempt, error_msg) do
     if attempt < max_retries do
       backoff = retry_backoff(attempt)
 
@@ -201,7 +198,7 @@ defmodule ABSmartly.HTTP.Client do
       )
 
       Process.sleep(round(backoff))
-      with_retry(request_fn, max_retries, attempt + 1, decode)
+      with_retry(request_fn, max_retries, attempt + 1)
     else
       Logger.error(error_msg)
       {:error, error_msg}
