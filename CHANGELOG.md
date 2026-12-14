@@ -5,7 +5,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.1.1] - Unreleased
+## [1.1.1] - 2026-12-14
 
 The context fetch asks for, and decodes, a compressed response. No public function, option or error changes.
 
@@ -90,6 +90,6 @@ First release of the ABsmartly Elixir SDK. Requires Elixir 1.17+ and Erlang/OTP 
   - A candidate passed over because its unit was missing, and never exposed, is assigned again once that unit is set (`set_unit/3`, `set_units/2`).
   - `variable_keys/1` lists each key's experiments in id order. (#7)
 
-[1.1.1]: https://github.com/absmartly/elixir-sdk/compare/v1.1.0...HEAD
+[1.1.1]: https://github.com/absmartly/elixir-sdk/compare/v1.1.0...v1.1.1
 [1.1.0]: https://github.com/absmartly/elixir-sdk/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/absmartly/elixir-sdk/releases/tag/v1.0.0
