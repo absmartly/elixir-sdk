@@ -8,7 +8,9 @@ defmodule ABSmartly.HTTP.Client do
 
   @default_timeout 30_000
 
-  # "<name>/<version>", e.g. "absmartly-elixir-sdk/1.1.0", so the collector can
+  alias ABSmartly.HTTP.ContentDecoding
+
+  # "<name>/<version>", e.g. "absmartly-elixir-sdk/1.1.1", so the collector can
   # report which SDK and version sent each request. The version is the one in
   # mix.exs, which is also the version published to Hex.
   @agent "absmartly-elixir-sdk/#{Mix.Project.config()[:version]}"
@@ -36,7 +38,10 @@ defmodule ABSmartly.HTTP.Client do
         application_version \\ nil
       ) do
     url = "#{endpoint}/context"
-    headers = build_headers(api_key, application, environment, application_version)
+
+    headers =
+      build_headers(api_key, application, environment, application_version) ++
+        [{"Accept-Encoding", ContentDecoding.accept_encoding()}]
 
     query_params = %{
       "application" => application,
@@ -49,15 +54,12 @@ defmodule ABSmartly.HTTP.Client do
       HTTPoison.get(full_url, headers, request_options(timeout))
     end
 
-    case with_retry(request_fn, retries) do
-      {:ok, body} ->
-        case ABSmartly.Switchback.Json.decode(body) do
-          {:ok, data} -> {:ok, data}
-          {:error, _} -> {:error, "Invalid JSON response"}
-        end
-
-      error ->
-        error
+    with {:ok, response} <- with_retry(request_fn, retries),
+         {:ok, body} <- ContentDecoding.decode(response) do
+      case ABSmartly.Switchback.Json.decode(body) do
+        {:ok, data} -> {:ok, data}
+        {:error, _} -> {:error, "Invalid JSON response"}
+      end
     end
   end
 
@@ -84,7 +86,7 @@ defmodule ABSmartly.HTTP.Client do
         end
 
         case with_retry(request_fn, retries) do
-          {:ok, _body} -> :ok
+          {:ok, _response} -> :ok
           error -> error
         end
 
@@ -142,9 +144,9 @@ defmodule ABSmartly.HTTP.Client do
 
   defp with_retry(request_fn, max_retries, attempt) do
     case request_fn.() do
-      {:ok, %HTTPoison.Response{status_code: status, body: body}}
+      {:ok, %HTTPoison.Response{status_code: status} = response}
       when status >= 200 and status < 300 ->
-        {:ok, body}
+        {:ok, response}
 
       {:ok, %HTTPoison.Response{status_code: status}} when status >= 300 and status < 400 ->
         Logger.warning("Redirect received: #{status}")

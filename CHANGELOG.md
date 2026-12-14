@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.1] - Unreleased
+
+The context fetch asks for, and decodes, a compressed response. No public function, option or error changes.
+
+### Changed
+
+- **The context fetch asks for a compressed response.** The context GET (`SDK.create_context/3`, `SDK.create_context_async/3`, `Context.refresh/1`) sent no `Accept-Encoding`, so the collector always sent the context uncompressed, unlike the Java and JavaScript SDKs. It now sends `Accept-Encoding: gzip` and decodes a gzip (or `x-gzip`) response, every member of it, as `:zlib.gunzip/1` does. With the optional `brotli` package installed it sends `br, gzip` and also decodes `br`. A response without `Content-Encoding`, or with `identity`, is used as before; so is a response with a coding the SDK does not decode (`br` without the `brotli` package, for example). A gzip or br body that cannot be decoded, or that has bytes after its end, fails the fetch with the existing `"Invalid JSON response"` error, and a refresh keeps the current context. A decoded body is limited to 512 MiB, checked as it is decoded. Affects everyone fetching context data through the SDK: the context now comes compressed when the collector supports it. Contexts created from data you fetch yourself (`SDK.create_context_with/4`, `Context.refresh/2`) and publishing are unchanged.
+
+### Added
+
+- **Optional `brotli` dependency** (`{:brotli, "~> 0.3.4"}`, [erl-brotli](https://github.com/yjh0502/erl-brotli), BSD-3-Clause, no dependencies of its own). OTP has no Brotli decoder, so `br` is requested only when your application includes it; it is a NIF compiled from C at `mix deps.compile`. Without it, `br` is not requested and nothing else changes. 0.3.4 is the minimum: earlier versions have an out-of-bounds write in the bundled decoder (EEF-CVE-2026-111497), and 0.3.2 also cuts a body that decodes to more than 4 MiB short. An application that already locks `brotli` below 0.3.4 should update it (`mix deps.update brotli`).
+
+### Tests
+
+- The vendored cross-SDK scenarios now include the Shared Variable Key group (340-368), which the 1.0.0 shared-key rule (#7) passes unchanged.
+
 ## [1.1.0] - 2026-12-02
 
 Adds switchback experiments. Every 1.0.0 public API and behavior is kept: experiments that are not switchbacks are assigned, exposed and published exactly as in 1.0.0.
@@ -74,5 +90,6 @@ First release of the ABsmartly Elixir SDK. Requires Elixir 1.17+ and Erlang/OTP 
   - A candidate passed over because its unit was missing, and never exposed, is assigned again once that unit is set (`set_unit/3`, `set_units/2`).
   - `variable_keys/1` lists each key's experiments in id order. (#7)
 
+[1.1.1]: https://github.com/absmartly/elixir-sdk/compare/v1.1.0...HEAD
 [1.1.0]: https://github.com/absmartly/elixir-sdk/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/absmartly/elixir-sdk/releases/tag/v1.0.0

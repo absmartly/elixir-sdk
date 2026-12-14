@@ -24,6 +24,12 @@ Then run:
 mix deps.get
 ```
 
+The context fetch asks for a gzip-compressed response and decodes it. To have it ask for Brotli (`br`) too, also add the optional [`brotli`](https://hex.pm/packages/brotli) package (a NIF built with a C compiler at `mix deps.compile`):
+
+```elixir
+{:brotli, "~> 0.3.4"}
+```
+
 ## Getting Started
 
 Please follow the [installation](#installation) instructions before trying the following code.
@@ -581,6 +587,12 @@ end
 ```
 
 ## Changelog
+
+### Compressed context fetches
+
+#### Changed
+
+- **The context fetch asks for a compressed response.** The context GET (on creation and refresh) sends `Accept-Encoding: gzip`, or `br, gzip` when the optional `brotli` package is installed, and decodes the response by its `Content-Encoding`. A response without `Content-Encoding` is used as before.
 
 ### Switchback experiments are served
 
