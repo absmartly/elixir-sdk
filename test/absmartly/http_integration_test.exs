@@ -574,6 +574,24 @@ defmodule ABSmartly.HTTPIntegrationTest do
     assert_recovered_goal(ctx)
   end
 
+  @tag responses: [413 | List.duplicate(:reject_odd, 60)]
+  test "a recovered goal gets a turn while fresh goals keep being rejected", %{server: server} do
+    {:ok, ctx} = SDK.create_context_with(holdout_sdk(server), @units, %Types.ContextData{})
+    :ok = Context.track(ctx, "2")
+    assert {:error, "Client error: 413"} = Context.publish(ctx)
+
+    for i <- 2..5 do
+      for goal <- [2 * i, 1, 3], do: :ok = Context.track(ctx, Integer.to_string(goal))
+      assert {:error, "Client error: 413"} = Context.publish(ctx)
+    end
+
+    assert_received {:accepted, ["4"]}
+    assert_received {:accepted, ["8"]}
+    assert_received {:accepted, ["2"]}
+    refute_received {:accepted, ["2"]}
+    assert {:error, {:disposed_unpublished, _}} = Context.dispose(ctx, attempts: 1)
+  end
+
   defp assert_recovered_goal(ctx) do
     assert {:error, "Client error: 413"} = Context.publish(ctx)
     assert Context.pending(ctx) == 3

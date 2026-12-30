@@ -78,7 +78,17 @@ defmodule ABSmartly.PublishBatches do
 
         :too_large ->
           config.progress.({:defer, elem(hd(items), 0)})
-          if rejected == 0, do: next(rest, config, limit, 1, @too_large), else: @too_large
+
+          case {rejected, config.retry} do
+            {0, [item | retry]} when rest != [] ->
+              next([item | rest], %{config | retry: retry}, 1, 1, @too_large)
+
+            {0, _} ->
+              next(rest, config, limit, 1, @too_large)
+
+            _ ->
+              @too_large
+          end
 
         {:error, _} = error ->
           error
