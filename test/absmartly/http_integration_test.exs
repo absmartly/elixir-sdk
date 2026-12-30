@@ -558,8 +558,11 @@ defmodule ABSmartly.HTTPIntegrationTest do
     assert Context.pending(ctx) == 4
     assert {:error, "Client error: 413"} = Context.publish(ctx)
     assert Context.pending(ctx) == 4
+    discard_prior_requests()
     :ok = Context.track(ctx, "10")
     assert {:error, "Client error: 413"} = Context.publish(ctx)
+    assert_received {:request, first}
+    assert names(first) == ["10"]
     assert Context.pending(ctx) == 4
     assert {:error, {:disposed_unpublished, _}} = Context.dispose(ctx, attempts: 1)
   end
@@ -837,6 +840,14 @@ defmodule ABSmartly.HTTPIntegrationTest do
     case List.keyfind(request.headers, name, 0) do
       {_, value} -> value
       nil -> nil
+    end
+  end
+
+  defp discard_prior_requests do
+    receive do
+      {:request, _} -> discard_prior_requests()
+    after
+      0 -> :ok
     end
   end
 
