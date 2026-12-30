@@ -594,10 +594,25 @@ defmodule ABSmartly.HTTPIntegrationTest do
       assert {:error, "Client error: 413"} = Context.publish(ctx)
     end
 
-    assert_received {:accepted, ["4"]}
-    assert_received {:accepted, ["8"]}
-    assert_received {:accepted, ["2"]}
-    refute_received {:accepted, ["2"]}
+    for name <- ~w(2 4 6 8 10), do: assert_received({:accepted, [^name]})
+    refute_received {:accepted, _}
+    assert Context.pending(ctx) == 8
+    assert {:error, {:disposed_unpublished, _}} = Context.dispose(ctx, attempts: 1)
+  end
+
+  @tag responses: List.duplicate(:reject_odd, 40)
+  test "an older rejection cannot stop finalisation before the valid tail", %{server: server} do
+    {:ok, ctx} = SDK.create_context_with(holdout_sdk(server), @units, %Types.ContextData{})
+    :ok = Context.track(ctx, "1")
+    assert {:error, "Client error: 413"} = Context.publish(ctx)
+    :ok = Context.track(ctx, "3")
+    for _ <- 1..50, do: :ok = Context.track(ctx, "4")
+    assert {:error, "Client error: 413"} = Context.finalize(ctx)
+    assert_received {:accepted, first}
+    assert_received {:accepted, rest}
+    assert first ++ rest == List.duplicate("4", 50)
+    refute_received {:accepted, _}
+    assert Context.pending(ctx) == 2
     assert {:error, {:disposed_unpublished, _}} = Context.dispose(ctx, attempts: 1)
   end
 

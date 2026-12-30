@@ -38,7 +38,7 @@ defmodule ABSmartly.PublishBatches do
         remaining: nil
       }
 
-      next(fresh, config, limit, 0, :ok)
+      next(fresh, config, limit, :none, :ok)
     end
   rescue
     error in Jason.EncodeError -> {:error, "Failed to encode events: #{Exception.message(error)}"}
@@ -56,6 +56,7 @@ defmodule ABSmartly.PublishBatches do
 
     if bytes > @max_bytes do
       config.progress.({:defer, elem(hd(items), 0)})
+      rejected = if rejected == :retry, do: :single, else: rejected
       next(rest, config, limit, rejected, {:error, "Event exceeds the collector size limit"})
     else
       body =
@@ -71,7 +72,7 @@ defmodule ABSmartly.PublishBatches do
         :ok ->
           ids = items |> Enum.take(count) |> Enum.map(&elem(&1, 0))
           config.progress.({:accepted, ids})
-          next(rest, config, if(rejected > 0, do: config.limit, else: limit), 0, result)
+          next(rest, config, if(rejected == :none, do: limit, else: config.limit), :none, result)
 
         :too_large when count > 1 ->
           next(items, config, div(count + 1, 2), rejected, result)
@@ -80,14 +81,14 @@ defmodule ABSmartly.PublishBatches do
           config.progress.({:defer, elem(hd(items), 0)})
 
           case {rejected, config.retry} do
-            {0, [item | retry]} when rest != [] ->
-              next([item | rest], %{config | retry: retry}, 1, 1, @too_large)
+            {:single, _} ->
+              @too_large
 
-            {0, _} ->
-              next(rest, config, limit, 1, @too_large)
+            {:none, [item | retry]} when rest != [] ->
+              next([item | rest], %{config | retry: retry}, 1, :retry, @too_large)
 
             _ ->
-              @too_large
+              next(rest, config, limit, :single, @too_large)
           end
 
         {:error, _} = error ->
