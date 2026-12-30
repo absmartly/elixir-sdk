@@ -555,6 +555,39 @@ defmodule ABSmartly.HTTPIntegrationTest do
     assert {:error, {:disposed_unpublished, _}} = Context.dispose(ctx, attempts: 1)
   end
 
+  @tag responses: List.duplicate(413, 4) ++ List.duplicate(:reject_odd, 40)
+  test "a deferred goal recovers despite two permanently rejected exposures", %{server: server} do
+    {:ok, ctx} = SDK.create_context_with(holdout_sdk(server), @units, %Types.ContextData{})
+    :ok = Context.track(ctx, "2")
+    assert {:error, "Client error: 413"} = Context.publish(ctx)
+    for name <- ~w(1 3), do: Context.treatment(ctx, name)
+    assert_recovered_goal(ctx)
+  end
+
+  @tag responses: List.duplicate(413, 7) ++ List.duplicate(:reject_odd, 40)
+  test "retries rotate past two permanently rejected goals in a deferred backlog", %{
+    server: server
+  } do
+    {:ok, ctx} = SDK.create_context_with(holdout_sdk(server), @units, %Types.ContextData{})
+    for name <- ~w(1 3 2), do: :ok = Context.track(ctx, name)
+    assert {:error, "Client error: 413"} = Context.publish(ctx)
+    assert_recovered_goal(ctx)
+  end
+
+  defp assert_recovered_goal(ctx) do
+    assert {:error, "Client error: 413"} = Context.publish(ctx)
+    assert Context.pending(ctx) == 3
+
+    for _ <- 1..3 do
+      assert {:error, "Client error: 413"} = Context.publish(ctx)
+    end
+
+    assert_received {:accepted, ["2"]}
+    refute_received {:accepted, _}
+    assert Context.pending(ctx) == 2
+    assert {:error, {:disposed_unpublished, _}} = Context.dispose(ctx, attempts: 1)
+  end
+
   defp even_batch?(goals), do: Enum.all?(goals, &(rem(String.to_integer(&1), 2) == 0))
 
   defp names(request) do
@@ -615,7 +648,14 @@ defmodule ABSmartly.HTTPIntegrationTest do
           413
 
         status == :reject_odd ->
-          if even_batch?(names(request)), do: 200, else: 413
+          goals = names(request)
+
+          if even_batch?(goals) do
+            send(test_pid, {:accepted, goals})
+            200
+          else
+            413
+          end
 
         status == :pause ->
           receive do

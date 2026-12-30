@@ -26,7 +26,7 @@ defmodule ABSmartly.PublishBatches do
             {event, i} <- Enum.with_index(events[key]),
             do: {{key, i}, event}
 
-      {retry, fresh} = Enum.split_with(items, fn {id, _} -> MapSet.member?(deferred, id) end)
+      {retry, fresh} = Enum.split_with(items, fn {id, _} -> Map.has_key?(deferred, id) end)
 
       config = %{
         envelope: envelope,
@@ -34,7 +34,7 @@ defmodule ABSmartly.PublishBatches do
         limit: limit,
         publish: publish,
         progress: progress,
-        retry: retry,
+        retry: Enum.sort_by(retry, fn {id, _} -> Map.fetch!(deferred, id) end),
         remaining: nil
       }
 

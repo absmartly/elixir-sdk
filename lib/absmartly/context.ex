@@ -45,7 +45,7 @@ defmodule ABSmartly.Context do
     pending_waiters: [],
     exposure_count: 0,
     goal_count: 0,
-    deferred: MapSet.new(),
+    deferred: %{},
     # The holdouts covering each covered experiment, by experiment name:
     # `{key, holdouts}`, the HoldoutData sorted by id and their ids and
     # iterations, precomputed so a cached read compares without allocating.
@@ -1467,7 +1467,7 @@ defmodule ABSmartly.Context do
                goals: [],
                exposure_count: 0,
                goal_count: 0,
-               deferred: MapSet.new()
+               deferred: %{}
            }}
 
         {{:error, reason}, remaining} ->
@@ -1631,10 +1631,15 @@ defmodule ABSmartly.Context do
   defp keep_pending(state, []), do: state
 
   defp keep_pending(state, updates) do
-    {accepted, deferred} =
-      Enum.reduce(updates, {MapSet.new(), state.deferred}, fn
-        {:accepted, ids}, {accepted, deferred} -> {Enum.into(ids, accepted), deferred}
-        {:defer, id}, {accepted, deferred} -> {accepted, MapSet.put(deferred, id)}
+    last = Enum.max(Map.values(state.deferred), fn -> 0 end)
+
+    {accepted, deferred, _} =
+      Enum.reduce(updates, {MapSet.new(), state.deferred, last}, fn
+        {:accepted, ids}, {accepted, deferred, rank} ->
+          {Enum.into(ids, accepted), deferred, rank}
+
+        {:defer, id}, {accepted, deferred, rank} ->
+          {accepted, Map.put(deferred, id, rank + 1), rank + 1}
       end)
 
     {exposures, deferred_exposures} =
@@ -1648,7 +1653,7 @@ defmodule ABSmartly.Context do
         goals: goals,
         exposure_count: length(exposures),
         goal_count: length(goals),
-        deferred: MapSet.union(deferred_exposures, deferred_goals)
+        deferred: Map.merge(deferred_exposures, deferred_goals)
     }
   end
 
@@ -1660,18 +1665,18 @@ defmodule ABSmartly.Context do
 
     postponed =
       for {{_, i}, new_index} <- Enum.with_index(pending),
-          MapSet.member?(deferred, {key, i}),
-          into: MapSet.new(),
-          do: {key, new_index}
+          rank = Map.get(deferred, {key, i}),
+          into: %{},
+          do: {{key, new_index}, rank}
 
     {Enum.reverse(Enum.map(pending, &elem(&1, 0))), postponed}
   end
 
   defp evict_oldest(deferred, key) do
-    for {type, i} <- deferred,
+    for {{type, i}, rank} <- deferred,
         type != key or i > 0,
-        into: MapSet.new(),
-        do: {type, if(type == key, do: i - 1, else: i)}
+        into: %{},
+        do: {{type, if(type == key, do: i - 1, else: i)}, rank}
   end
 
   defp await_task(%Task{ref: ref, pid: task_pid} = task, timeout) do
