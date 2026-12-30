@@ -48,7 +48,6 @@ defmodule ABSmartly.PublishBatches do
   defp next(_, %{remaining: 0}, _, _, _), do: @too_large
 
   defp next([], config, limit, rejected, result) do
-    config.progress.(:retry)
     next(config.retry, %{config | retry: []}, limit, rejected, result)
   end
 

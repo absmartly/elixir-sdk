@@ -1635,7 +1635,6 @@ defmodule ABSmartly.Context do
       Enum.reduce(updates, {MapSet.new(), state.deferred}, fn
         {:accepted, ids}, {accepted, deferred} -> {Enum.into(ids, accepted), deferred}
         {:defer, id}, {accepted, deferred} -> {accepted, MapSet.put(deferred, id)}
-        :retry, {accepted, deferred} -> {accepted, MapSet.difference(deferred, state.deferred)}
       end)
 
     {exposures, deferred_exposures} =

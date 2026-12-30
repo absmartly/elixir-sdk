@@ -541,6 +541,20 @@ defmodule ABSmartly.HTTPIntegrationTest do
     GenServer.stop(ctx)
   end
 
+  @tag responses: List.duplicate(:reject_odd, 60)
+  test "an interrupted retry keeps unattempted rejects behind new goals", %{server: server} do
+    {:ok, ctx} = SDK.create_context_with(holdout_sdk(server), @units, %Types.ContextData{})
+    for i <- 1..8, do: :ok = Context.track(ctx, Integer.to_string(i))
+    assert {:error, "Client error: 413"} = Context.publish(ctx)
+    assert Context.pending(ctx) == 4
+    assert {:error, "Client error: 413"} = Context.publish(ctx)
+    assert Context.pending(ctx) == 4
+    :ok = Context.track(ctx, "10")
+    assert {:error, "Client error: 413"} = Context.publish(ctx)
+    assert Context.pending(ctx) == 4
+    assert {:error, {:disposed_unpublished, _}} = Context.dispose(ctx, attempts: 1)
+  end
+
   defp even_batch?(goals), do: Enum.all?(goals, &(rem(String.to_integer(&1), 2) == 0))
 
   defp names(request) do
