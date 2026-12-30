@@ -65,7 +65,9 @@ defmodule ABSmartly.HTTPIntegrationTest do
                     )
 
   setup context do
-    {:ok, server} = start_server(Map.get(context, :get_body, @get_body))
+    {:ok, server} =
+      start_server(Map.get(context, :get_body, @get_body), Map.get(context, :responses, []))
+
     on_exit(fn -> stop_server(server) end)
     {:ok, server: server}
   end
@@ -319,11 +321,167 @@ defmodule ABSmartly.HTTPIntegrationTest do
     assert_held_out(ctx)
   end
 
+  @mib 1024 * 1024
+
+  @tag responses: [401, 401, 401]
+  test "a retained queue drains in bounded UTF-8 requests after an outage", %{server: server} do
+    {:ok, ctx} = SDK.create_context_with(holdout_sdk(server), @units, %Types.ContextData{})
+    value = String.duplicate("🧪", 925_000)
+
+    for i <- 1..3 do
+      :ok = Context.track(ctx, "g#{i}", %{"value" => value})
+      assert {:error, "Client error: 401"} = Context.publish(ctx)
+      assert Context.pending(ctx) == i
+    end
+
+    :ok = Context.track(ctx, "g4", %{"value" => value})
+    assert :ok = Context.publish(ctx)
+    assert Context.pending(ctx) == 0
+    requests = collect_requests(5, [])
+    sizes = Enum.map(requests, &byte_size(&1.body))
+    assert Enum.max(sizes) <= 9 * @mib
+    assert Enum.map(requests, &names/1) == [~w(g1), ~w(g1 g2), ~w(g1 g2), ~w(g1 g2), ~w(g3 g4)]
+    GenServer.stop(ctx)
+  end
+
+  test "unit fanout limits mixed requests and preserves order", %{server: server} do
+    {:ok, ctx} =
+      SDK.create_context_with(holdout_sdk(server), @switchback_units, %Types.ContextData{})
+
+    Context.treatment(ctx, "exp")
+    for i <- 1..4500, do: :ok = Context.track(ctx, "g#{i}")
+    assert :ok = Context.publish(ctx)
+    [first, second] = collect_requests(2, [])
+    assert names(first) == ["exp" | Enum.map(1..4499, &"g#{&1}")]
+    assert names(second) == ["g4500"]
+    assert Context.pending(ctx) == 0
+    GenServer.stop(ctx)
+  end
+
+  test "an exact 10 MiB event passes, a larger one stays queued and a later goal drains", %{
+    server: server
+  } do
+    {:ok, ctx} = SDK.create_context_with(holdout_sdk(server), @units, %Types.ContextData{})
+    :ok = Context.set_attribute(ctx, "escaped", "🧪\n")
+    :ok = Context.track(ctx, "size", %{"text" => ""})
+    :ok = Context.publish(ctx)
+    [empty] = collect_requests(1, [])
+    data = String.duplicate("x", 10 * @mib - byte_size(empty.body))
+    :ok = Context.track(ctx, "size", %{"text" => data})
+    :ok = Context.track(ctx, "over", %{"text" => data <> "x"})
+    :ok = Context.track(ctx, "last")
+    assert {:error, "Event exceeds the collector size limit"} = Context.publish(ctx)
+    assert Context.pending(ctx) == 1
+    [exact, last] = collect_requests(2, [])
+    assert byte_size(exact.body) == 10 * @mib
+    assert names(exact) == ["size"]
+    assert names(last) == ["last"]
+    assert {:error, {:disposed_unpublished, _}} = Context.dispose(ctx, attempts: 1)
+    refute_received {:request, _}
+  end
+
+  @tag responses: [413, 200, :pause]
+  test "after a split, only unconfirmed events and concurrent tracking are retried", %{
+    server: server
+  } do
+    {:ok, ctx} = SDK.create_context_with(holdout_sdk(server), @units, %Types.ContextData{})
+    Context.treatment(ctx, "exp")
+    for goal <- ~w(a b c), do: :ok = Context.track(ctx, goal)
+    publish = Task.async(fn -> Context.publish(ctx) end)
+    assert Enum.map(collect_requests(3, []), &names/1) == [~w(exp a b c), ~w(exp a), ~w(b c)]
+    track = :gen_server.send_request(ctx, {:track, "during", nil})
+    send(server.acceptor, {:respond, 401})
+    assert {:error, "Client error: 401"} = Task.await(publish)
+    assert {:reply, :ok} = :gen_server.wait_response(track, 5000)
+    assert Context.pending(ctx) == 3
+    assert :ok = Context.finalize(ctx)
+    assert Context.pending(ctx) == 0
+    [retry] = collect_requests(1, [])
+    assert names(retry) == ~w(b c during)
+    GenServer.stop(ctx)
+  end
+
+  @tag responses: [413, 200, :pause]
+  test "shutdown during the second batch only republishes the unconfirmed goal", %{server: server} do
+    {:ok, sdk} = holdout_sdk(server)
+
+    {:ok, ctx} =
+      Context.start_link(sdk.config, %Types.ContextData{}, %Types.ContextConfig{units: @units})
+
+    Process.unlink(ctx)
+    monitor = Process.monitor(ctx)
+    for goal <- ~w(a b), do: :ok = Context.track(ctx, goal)
+    publish = :gen_server.send_request(ctx, :publish)
+    assert Enum.map(collect_requests(3, []), &names/1) == [~w(a b), ~w(a), ~w(b)]
+    Process.exit(ctx, :shutdown)
+    send(server.acceptor, {:respond, 401})
+    assert_receive {:DOWN, ^monitor, :process, ^ctx, :shutdown}, 5000
+    assert {:error, {:shutdown, ^ctx}} = :gen_server.wait_response(publish, 5000)
+    assert_received {:request, retry}
+    assert names(retry) == ["b"]
+    refute_received {:request, _}
+  end
+
+  test "oversized shared attributes leave the queue intact without a PUT", %{server: server} do
+    {:ok, ctx} = SDK.create_context_with(holdout_sdk(server), @units, %Types.ContextData{})
+    :ok = Context.set_attribute(ctx, "oversized", String.duplicate("x", 10 * @mib))
+    :ok = Context.track(ctx, "a")
+    assert {:error, "Publish metadata exceeds the collector size limit"} = Context.publish(ctx)
+    assert Context.pending(ctx) == 1
+    refute_received {:request, _}
+    assert {:error, {:disposed_unpublished, _}} = Context.dispose(ctx, attempts: 1)
+  end
+
+  @tag responses: [413, 413, 200, 413, 200]
+  test "a rejected singleton does not block the next event or seal the context", %{server: server} do
+    {:ok, ctx} = SDK.create_context_with(holdout_sdk(server), @units, %Types.ContextData{})
+    for goal <- ~w(a b c d), do: :ok = Context.track(ctx, goal)
+    assert {:error, "Client error: 413"} = Context.finalize(ctx)
+    refute Context.is_finalized?(ctx)
+    assert Context.pending(ctx) == 1
+    assert :ok = Context.finalize(ctx)
+
+    assert Enum.map(collect_requests(6, []), &names/1) == [
+             ~w(a b c d),
+             ~w(a b),
+             ~w(a),
+             ~w(b),
+             ~w(c),
+             ~w(d)
+           ]
+
+    assert_received {:request, retry}
+    assert names(retry) == ["b"]
+    assert Context.pending(ctx) == 0
+    GenServer.stop(ctx)
+  end
+
+  @tag responses: [413, 413, 413, 413]
+  test "two consecutive single rejections stop the flush and keep the untouched tail", %{
+    server: server
+  } do
+    {:ok, ctx} = SDK.create_context_with(holdout_sdk(server), @units, %Types.ContextData{})
+    for goal <- ~w(a b c d), do: :ok = Context.track(ctx, goal)
+    assert {:error, "Client error: 413"} = Context.publish(ctx)
+    assert Context.pending(ctx) == 4
+    assert Enum.map(collect_requests(4, []), &names/1) == [~w(a b c d), ~w(a b), ~w(a), ~w(b)]
+    refute_received {:request, _}
+    assert :ok = Context.publish(ctx)
+    assert_received {:request, retry}
+    assert names(retry) == ~w(a b c d)
+    GenServer.stop(ctx)
+  end
+
+  defp names(request) do
+    body = Jason.decode!(request.body)
+    Enum.map(body["exposures"] ++ body["goals"], & &1["name"])
+  end
+
   # ---------------------------------------------------------------------------
   # Tiny hermetic HTTP/1.1 server over :gen_tcp.
   # ---------------------------------------------------------------------------
 
-  defp start_server(get_body) do
+  defp start_server(get_body, responses) do
     test_pid = self()
 
     {:ok, listen} =
@@ -338,7 +496,7 @@ defmodule ABSmartly.HTTPIntegrationTest do
     {:ok, port} = :inet.port(listen)
 
     acceptor =
-      spawn_link(fn -> accept_loop(listen, test_pid, get_body) end)
+      spawn_link(fn -> accept_loop(listen, test_pid, get_body, responses) end)
 
     {:ok, %{listen: listen, port: port, acceptor: acceptor}}
   end
@@ -347,11 +505,12 @@ defmodule ABSmartly.HTTPIntegrationTest do
     :gen_tcp.close(listen)
   end
 
-  defp accept_loop(listen, test_pid, get_body) do
+  defp accept_loop(listen, test_pid, get_body, responses) do
     case :gen_tcp.accept(listen) do
       {:ok, socket} ->
-        handle_connection(socket, test_pid, get_body)
-        accept_loop(listen, test_pid, get_body)
+        {status, remaining} = List.pop_at(responses, 0, 200)
+        handle_connection(socket, test_pid, get_body, status)
+        accept_loop(listen, test_pid, get_body, remaining)
 
       {:error, :closed} ->
         :ok
@@ -361,18 +520,35 @@ defmodule ABSmartly.HTTPIntegrationTest do
     end
   end
 
-  defp handle_connection(socket, test_pid, get_body) do
+  defp handle_connection(socket, test_pid, get_body, status) do
     request = read_request(socket, "")
     send(test_pid, {:request, request})
 
+    status =
+      cond do
+        byte_size(request.body) > 10 * @mib ->
+          413
+
+        status == :pause ->
+          receive do
+            {:respond, code} -> code
+          after
+            5000 -> 500
+          end
+
+        true ->
+          status
+      end
+
     body =
-      case request.method do
-        "GET" -> get_body
+      case {request.method, status} do
+        {"GET", _} -> get_body
+        {_, 413} -> "<html>too large</html>"
         _ -> "{}"
       end
 
     response =
-      "HTTP/1.1 200 OK\r\n" <>
+      "HTTP/1.1 #{status} Response\r\n" <>
         "Content-Type: application/json\r\n" <>
         "Content-Length: #{byte_size(body)}\r\n" <>
         "Connection: close\r\n\r\n" <> body

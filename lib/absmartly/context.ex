@@ -788,7 +788,16 @@ defmodule ABSmartly.Context do
 
   @impl true
   def handle_call(:publish, _from, state) do
-    with_ready(state, true, fn -> do_publish(state) end)
+    case check_ready(state, true) do
+      :ok ->
+        case do_publish(state) do
+          {{:shutdown, reason}, remaining} -> {:stop, reason, remaining}
+          {reply, remaining} -> {:reply, reply, remaining}
+        end
+
+      error ->
+        {:reply, error, state}
+    end
   end
 
   @impl true
@@ -797,6 +806,9 @@ defmodule ABSmartly.Context do
       {:reply, :ok, state}
     else
       case do_publish(%{state | finalizing: true}) do
+        {{:shutdown, reason}, remaining} ->
+          {:stop, reason, remaining}
+
         {:ok, new_state} ->
           new_state = %{new_state | finalized: true, finalizing: false}
           emit_event(new_state, :finalize, nil)
@@ -1428,14 +1440,6 @@ defmodule ABSmartly.Context do
     state
   end
 
-  # Sends the queued exposures and goals to the publisher. The queues are only
-  # cleared once the publisher accepts them; on any failure they are kept for
-  # the next publish/finalize, an `:error` event is emitted and
-  # `{:error, reason}` is returned. The `:publish` event is emitted only after
-  # the publisher succeeds.
-  #
-  # The GenServer is blocked for the duration of the call, so no events can be
-  # queued in between and the state can be used as-is on either outcome.
   defp do_publish(state) do
     if state.exposures != [] or state.goals != [] do
       event_map = build_publish_event_map(state)
@@ -1449,10 +1453,13 @@ defmodule ABSmartly.Context do
           emit_event(state, :publish, event_map)
           {:ok, %{state | exposures: [], goals: [], exposure_count: 0, goal_count: 0}}
 
-        {:error, reason} ->
-          Logger.error("Failed to publish events, keeping them queued")
+        {{:error, reason}, remaining} ->
+          Logger.error("Failed to publish events, keeping unconfirmed events queued")
           emit_event(state, :error, reason)
-          {{:error, reason}, state}
+          {{:error, reason}, remaining}
+
+        {{:shutdown, _}, _} = shutdown ->
+          shutdown
       end
     else
       {:ok, state}
@@ -1557,17 +1564,24 @@ defmodule ABSmartly.Context do
       {:ok, {:error, _} = error} -> error
       {:ok, other} -> {:error, {:unexpected_fetch_result, other}}
       {:exit, reason} -> {:error, {:exit, reason}}
+      {:shutdown, reason} -> exit(reason)
       nil -> {:error, "Context refresh timed out"}
     end
   end
 
   defp run_publisher(state, event_map) do
     publisher = Map.get(state.sdk_config, :publisher, ABSmartly.DefaultContextPublisher)
+    owner = self()
+    ref = make_ref()
 
     task =
       Task.async(fn ->
         try do
-          call_publisher(publisher, state.sdk_config, event_map)
+          if publisher == ABSmartly.DefaultContextPublisher do
+            HTTP.Client.publish_batches(state.sdk_config, event_map, &send(owner, {ref, &1}))
+          else
+            call_publisher(publisher, state.sdk_config, event_map)
+          end
         rescue
           exception -> {:error, Exception.message(exception)}
         catch
@@ -1575,13 +1589,45 @@ defmodule ABSmartly.Context do
         end
       end)
 
-    await_publisher(task, publish_deadline(state.sdk_config, publisher))
+    result = await_publisher(task, publish_deadline(state.sdk_config, publisher))
+    accepted = accepted_batches(ref, [])
+
+    case result do
+      :ok -> :ok
+      failure -> {failure, keep_pending(state, accepted)}
+    end
   end
 
-  # Waits for the task, but also reacts to the supervisor's shutdown signal (we
-  # trap exits) so in-flight work cannot outlive the child shutdown budget: the
-  # task is killed and the shutdown reason is re-raised so terminate/2 runs its
-  # bounded final publish.
+  defp accepted_batches(ref, ranges) do
+    receive do
+      {^ref, range} -> accepted_batches(ref, [range | ranges])
+    after
+      0 -> ranges
+    end
+  end
+
+  defp keep_pending(state, []), do: state
+
+  defp keep_pending(state, ranges) do
+    accepted = ranges |> Stream.concat() |> MapSet.new()
+    exposures = pending_events(state.exposures, state.exposure_count, accepted)
+    goals = pending_events(state.goals, state.exposure_count + state.goal_count, accepted)
+
+    %{
+      state
+      | exposures: exposures,
+        goals: goals,
+        exposure_count: length(exposures),
+        goal_count: length(goals)
+    }
+  end
+
+  defp pending_events(events, count, accepted) do
+    for {event, i} <- Enum.with_index(events),
+        not MapSet.member?(accepted, count - i - 1),
+        do: event
+  end
+
   defp await_task(%Task{ref: ref, pid: task_pid} = task, timeout) do
     parent = parent_pid()
 
@@ -1596,7 +1642,7 @@ defmodule ABSmartly.Context do
 
         {:EXIT, ^parent, reason} when parent != nil ->
           Task.shutdown(task, :brutal_kill)
-          exit(reason)
+          {:shutdown, reason}
       after
         timeout -> Task.shutdown(task, :brutal_kill)
       end
@@ -1609,6 +1655,7 @@ defmodule ABSmartly.Context do
     case await_task(task, timeout) do
       {:ok, result} -> normalize_publish_result(result)
       {:exit, reason} -> {:error, {:exit, reason}}
+      {:shutdown, _} = shutdown -> shutdown
       nil -> {:error, "Publish timed out"}
     end
   end
@@ -1646,7 +1693,7 @@ defmodule ABSmartly.Context do
         :ok ->
           Logger.info("Successfully published pending data on terminate")
 
-        {:error, _reason} ->
+        {_failure, _remaining} ->
           Logger.error("Failed to publish on terminate")
       end
     end
