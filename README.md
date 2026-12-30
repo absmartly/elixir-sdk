@@ -319,7 +319,7 @@ Sometimes it is necessary to ensure all events have been published to the ABsmar
 :ok = Context.publish(context)
 ```
 
-The default publisher sends requests sequentially, targeting 9 MiB of encoded JSON and 9,000 messages after accounting for the number of units. A single event can use up to 10 MiB including shared attributes. If the collector returns HTTP 413, the publisher splits the request and tries smaller batches. It can skip a rejected event to send later ones, stopping after two consecutive single-event rejections from the collector.
+The default publisher sends requests sequentially, targeting 9 MiB of encoded JSON and 9,000 messages after accounting for the number of units. A single event can use up to 10 MiB including shared attributes. If the collector returns HTTP 413, the publisher splits the request and tries smaller batches. After the first HTTP 413, the publisher makes at most 32 more requests without transport retries. It stops earlier after two consecutive single-event rejections. On the next publish it sends other queued events before retrying events rejected individually.
 
 If publishing fails, `publish/1` returns `{:error, reason}` and emits an `error` event. Only unconfirmed exposures and goals remain queued for the next `publish/1` or `finalize/1`. A timeout can leave delivery uncertain, so retrying may produce duplicates. Events that exceed the size limit on their own stay pending. Custom publishers still receive the full event map in one call.
 

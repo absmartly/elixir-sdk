@@ -94,7 +94,7 @@ defmodule ABSmartly.HTTP.Client do
   end
 
   @doc false
-  def publish_batches(config, events, accepted) do
+  def publish_batches(config, events, deferred, progress) do
     headers =
       build_headers(
         config.api_key,
@@ -103,8 +103,12 @@ defmodule ABSmartly.HTTP.Client do
         Map.get(config, :application_version)
       )
 
-    publish = &put(config.endpoint, headers, &1, config.retries, config.timeout)
-    ABSmartly.PublishBatches.run(events, publish, accepted)
+    publish = fn body, recovering ->
+      retries = if recovering, do: 0, else: config.retries
+      put(config.endpoint, headers, body, retries, config.timeout)
+    end
+
+    ABSmartly.PublishBatches.run(events, deferred, publish, progress)
   end
 
   defp put(endpoint, headers, body, retries, timeout) do

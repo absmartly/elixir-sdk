@@ -45,6 +45,7 @@ defmodule ABSmartly.Context do
     pending_waiters: [],
     exposure_count: 0,
     goal_count: 0,
+    deferred: MapSet.new(),
     # The holdouts covering each covered experiment, by experiment name:
     # `{key, holdouts}`, the HoldoutData sorted by id and their ids and
     # iterations, precomputed so a cached read compares without allocating.
@@ -1214,7 +1215,8 @@ defmodule ABSmartly.Context do
         %{
           state
           | exposures: Enum.drop(state.exposures, -1),
-            exposure_count: state.exposure_count - 1
+            exposure_count: state.exposure_count - 1,
+            deferred: evict_oldest(state.deferred, "exposures")
         }
       else
         state
@@ -1430,7 +1432,13 @@ defmodule ABSmartly.Context do
     state =
       if state.goal_count >= @max_queue_size do
         Logger.error("Goal queue size limit reached (#{@max_queue_size}), dropping oldest")
-        %{state | goals: Enum.drop(state.goals, -1), goal_count: state.goal_count - 1}
+
+        %{
+          state
+          | goals: Enum.drop(state.goals, -1),
+            goal_count: state.goal_count - 1,
+            deferred: evict_oldest(state.deferred, "goals")
+        }
       else
         state
       end
@@ -1451,7 +1459,16 @@ defmodule ABSmartly.Context do
           )
 
           emit_event(state, :publish, event_map)
-          {:ok, %{state | exposures: [], goals: [], exposure_count: 0, goal_count: 0}}
+
+          {:ok,
+           %{
+             state
+             | exposures: [],
+               goals: [],
+               exposure_count: 0,
+               goal_count: 0,
+               deferred: MapSet.new()
+           }}
 
         {{:error, reason}, remaining} ->
           Logger.error("Failed to publish events, keeping unconfirmed events queued")
@@ -1578,7 +1595,12 @@ defmodule ABSmartly.Context do
       Task.async(fn ->
         try do
           if publisher == ABSmartly.DefaultContextPublisher do
-            HTTP.Client.publish_batches(state.sdk_config, event_map, &send(owner, {ref, &1}))
+            HTTP.Client.publish_batches(
+              state.sdk_config,
+              event_map,
+              state.deferred,
+              &send(owner, {ref, &1})
+            )
           else
             call_publisher(publisher, state.sdk_config, event_map)
           end
@@ -1590,42 +1612,67 @@ defmodule ABSmartly.Context do
       end)
 
     result = await_publisher(task, publish_deadline(state.sdk_config, publisher))
-    accepted = accepted_batches(ref, [])
+    progress = publish_progress(ref, [])
 
     case result do
       :ok -> :ok
-      failure -> {failure, keep_pending(state, accepted)}
+      failure -> {failure, keep_pending(state, progress)}
     end
   end
 
-  defp accepted_batches(ref, ranges) do
+  defp publish_progress(ref, updates) do
     receive do
-      {^ref, range} -> accepted_batches(ref, [range | ranges])
+      {^ref, update} -> publish_progress(ref, [update | updates])
     after
-      0 -> ranges
+      0 -> Enum.reverse(updates)
     end
   end
 
   defp keep_pending(state, []), do: state
 
-  defp keep_pending(state, ranges) do
-    accepted = ranges |> Stream.concat() |> MapSet.new()
-    exposures = pending_events(state.exposures, state.exposure_count, accepted)
-    goals = pending_events(state.goals, state.exposure_count + state.goal_count, accepted)
+  defp keep_pending(state, updates) do
+    {accepted, deferred} =
+      Enum.reduce(updates, {MapSet.new(), state.deferred}, fn
+        {:accepted, ids}, {accepted, deferred} -> {Enum.into(ids, accepted), deferred}
+        {:defer, id}, {accepted, deferred} -> {accepted, MapSet.put(deferred, id)}
+        :retry, {accepted, deferred} -> {accepted, MapSet.difference(deferred, state.deferred)}
+      end)
+
+    {exposures, deferred_exposures} =
+      pending_events("exposures", state.exposures, accepted, deferred)
+
+    {goals, deferred_goals} = pending_events("goals", state.goals, accepted, deferred)
 
     %{
       state
       | exposures: exposures,
         goals: goals,
         exposure_count: length(exposures),
-        goal_count: length(goals)
+        goal_count: length(goals),
+        deferred: MapSet.union(deferred_exposures, deferred_goals)
     }
   end
 
-  defp pending_events(events, count, accepted) do
-    for {event, i} <- Enum.with_index(events),
-        not MapSet.member?(accepted, count - i - 1),
-        do: event
+  defp pending_events(key, events, accepted, deferred) do
+    pending =
+      for {event, i} <- Enum.with_index(Enum.reverse(events)),
+          not MapSet.member?(accepted, {key, i}),
+          do: {event, i}
+
+    postponed =
+      for {{_, i}, new_index} <- Enum.with_index(pending),
+          MapSet.member?(deferred, {key, i}),
+          into: MapSet.new(),
+          do: {key, new_index}
+
+    {Enum.reverse(Enum.map(pending, &elem(&1, 0))), postponed}
+  end
+
+  defp evict_oldest(deferred, key) do
+    for {type, i} <- deferred,
+        type != key or i > 0,
+        into: MapSet.new(),
+        do: {type, if(type == key, do: i - 1, else: i)}
   end
 
   defp await_task(%Task{ref: ref, pid: task_pid} = task, timeout) do

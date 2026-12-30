@@ -4,9 +4,10 @@ defmodule ABSmartly.PublishBatches do
   @target_bytes 9 * 1024 * 1024
   @max_bytes 10 * 1024 * 1024
   @max_messages 9_000
+  @recovery_attempts 32
   @too_large {:error, "Client error: 413"}
 
-  def run(events, publish, accepted) do
+  def run(events, deferred, publish, progress) do
     limit = max(1, div(@max_messages, max(1, length(events["units"]))))
 
     envelope =
@@ -15,87 +16,87 @@ defmodule ABSmartly.PublishBatches do
       |> Map.update!("attributes", &fragment/1)
       |> Map.update!("units", &fragment/1)
 
-    bytes = encoded_size(envelope)
+    bytes = IO.iodata_length(Jason.encode_to_iodata!(envelope))
 
     if bytes >= @max_bytes do
       {:error, "Publish metadata exceeds the collector size limit"}
     else
       items =
-        Enum.map(events["exposures"], &{"exposures", &1}) ++
-          Enum.map(events["goals"], &{"goals", &1})
+        for key <- ["exposures", "goals"],
+            {event, i} <- Enum.with_index(events[key]),
+            do: {{key, i}, event}
+
+      {retry, fresh} = Enum.split_with(items, fn {id, _} -> MapSet.member?(deferred, id) end)
 
       config = %{
         envelope: envelope,
         bytes: bytes,
         limit: limit,
         publish: publish,
-        accepted: accepted
+        progress: progress,
+        retry: retry,
+        remaining: nil
       }
 
-      next(items, config, limit, 0, 0, :ok)
+      next(fresh, config, limit, 0, :ok)
     end
   rescue
     error in Jason.EncodeError -> {:error, "Failed to encode events: #{Exception.message(error)}"}
   end
 
-  defp next([], _, _, _, _, result), do: result
+  defp next([], %{retry: []}, _, _, result), do: result
+  defp next(_, %{remaining: 0}, _, _, _), do: @too_large
 
-  defp next(items, config, limit, index, rejected, result) do
+  defp next([], config, limit, rejected, result) do
+    config.progress.(:retry)
+    next(config.retry, %{config | retry: []}, limit, rejected, result)
+  end
+
+  defp next(items, config, limit, rejected, result) do
     {batch, rest, count, bytes} = take(items, config.envelope, config.bytes, limit, 0)
 
-    response =
-      if bytes > @max_bytes do
-        :oversized
-      else
-        body =
-          batch
-          |> Map.update!("exposures", &Enum.reverse/1)
-          |> Map.update!("goals", &Enum.reverse/1)
+    if bytes > @max_bytes do
+      config.progress.({:defer, elem(hd(items), 0)})
+      next(rest, config, limit, rejected, {:error, "Event exceeds the collector size limit"})
+    else
+      body =
+        batch
+        |> Map.update!("exposures", &Enum.reverse/1)
+        |> Map.update!("goals", &Enum.reverse/1)
+        |> Jason.encode!()
 
-        config.publish.(Jason.encode!(body))
+      response = config.publish.(body, config.remaining != nil)
+      config = consume_attempt(config, response)
+
+      case response do
+        :ok ->
+          ids = items |> Enum.take(count) |> Enum.map(&elem(&1, 0))
+          config.progress.({:accepted, ids})
+          next(rest, config, if(rejected > 0, do: config.limit, else: limit), 0, result)
+
+        :too_large when count > 1 ->
+          next(items, config, div(count + 1, 2), rejected, result)
+
+        :too_large ->
+          config.progress.({:defer, elem(hd(items), 0)})
+          if rejected == 0, do: next(rest, config, limit, 1, @too_large), else: @too_large
+
+        {:error, _} = error ->
+          error
       end
-
-    case response do
-      :ok ->
-        config.accepted.(index..(index + count - 1))
-
-        next(
-          rest,
-          config,
-          if(rejected > 0, do: config.limit, else: limit),
-          index + count,
-          0,
-          result
-        )
-
-      :too_large when count > 1 ->
-        next(items, config, div(count + 1, 2), index, rejected, result)
-
-      :too_large when rejected == 0 ->
-        next(rest, config, limit, index + 1, 1, @too_large)
-
-      :too_large ->
-        @too_large
-
-      :oversized ->
-        next(
-          rest,
-          config,
-          limit,
-          index + 1,
-          rejected,
-          {:error, "Event exceeds the collector size limit"}
-        )
-
-      {:error, _} = error ->
-        error
     end
   end
+
+  defp consume_attempt(%{remaining: nil} = config, :too_large),
+    do: %{config | remaining: @recovery_attempts}
+
+  defp consume_attempt(%{remaining: nil} = config, _), do: config
+  defp consume_attempt(config, _), do: %{config | remaining: config.remaining - 1}
 
   defp take(items, batch, bytes, limit, count) when count == limit or items == [],
     do: {batch, items, count, bytes}
 
-  defp take([{key, event} | rest] = items, batch, bytes, limit, count) do
+  defp take([{{key, _}, event} | rest] = items, batch, bytes, limit, count) do
     encoded = Jason.encode_to_iodata!(event)
     size = bytes + IO.iodata_length(encoded) + if(batch[key] == [], do: 0, else: 1)
 
@@ -108,5 +109,4 @@ defmodule ABSmartly.PublishBatches do
   end
 
   defp fragment(value), do: Jason.Fragment.new(Jason.encode_to_iodata!(value))
-  defp encoded_size(value), do: IO.iodata_length(Jason.encode_to_iodata!(value))
 end

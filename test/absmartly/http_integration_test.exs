@@ -456,21 +456,92 @@ defmodule ABSmartly.HTTPIntegrationTest do
     GenServer.stop(ctx)
   end
 
-  @tag responses: [413, 413, 413, 413]
-  test "two consecutive single rejections stop the flush and keep the untouched tail", %{
+  @tag responses: [413, 413, 413, 413, 401, 200, 413, 413, 413]
+  test "two rejected singletons defer to the untouched tail and new arrivals across failures", %{
     server: server
   } do
     {:ok, ctx} = SDK.create_context_with(holdout_sdk(server), @units, %Types.ContextData{})
-    for goal <- ~w(a b c d), do: :ok = Context.track(ctx, goal)
+    Context.treatment(ctx, "exp")
+    for goal <- ~w(b c d), do: :ok = Context.track(ctx, goal)
     assert {:error, "Client error: 413"} = Context.publish(ctx)
     assert Context.pending(ctx) == 4
-    assert Enum.map(collect_requests(4, []), &names/1) == [~w(a b c d), ~w(a b), ~w(a), ~w(b)]
+
+    assert Enum.map(collect_requests(4, []), &names/1) == [
+             ~w(exp b c d),
+             ~w(exp b),
+             ~w(exp),
+             ~w(b)
+           ]
+
     refute_received {:request, _}
-    assert :ok = Context.publish(ctx)
+    assert {:error, "Client error: 401"} = Context.publish(ctx)
     assert_received {:request, retry}
-    assert names(retry) == ~w(a b c d)
+    assert names(retry) == ~w(c d)
+    :ok = Context.track(ctx, "later")
+    assert {:error, "Client error: 413"} = Context.finalize(ctx)
+
+    assert Enum.map(collect_requests(4, []), &names/1) == [
+             ~w(c d later),
+             ~w(exp b),
+             ~w(exp),
+             ~w(b)
+           ]
+
+    assert Context.pending(ctx) == 2
+    assert :ok = Context.finalize(ctx)
+    assert_received {:request, remaining}
+    assert names(remaining) == ~w(exp b)
+    assert Context.pending(ctx) == 0
     GenServer.stop(ctx)
   end
+
+  @tag responses: List.duplicate(:reject_odd, 33)
+  test "alternating rejections and successes cannot exhaust the queue in one recovery", %{
+    server: server
+  } do
+    {:ok, ctx} = SDK.create_context_with(holdout_sdk(server), @units, %Types.ContextData{})
+    goals = Enum.map(1..1000, &Integer.to_string/1)
+    for goal <- goals, do: :ok = Context.track(ctx, goal)
+    assert {:error, "Client error: 413"} = Context.publish(ctx)
+    attempts = collect_requests(33, [])
+    assert length(attempts) == 33
+    refute_received {:request, _}
+    accepted = attempts |> Enum.map(&names/1) |> Enum.filter(&even_batch?/1) |> List.flatten()
+    assert length(accepted) >= 2
+    assert Context.pending(ctx) == 1000 - length(accepted)
+    assert :ok = Context.publish(ctx)
+    assert Context.pending(ctx) == 0
+    [fresh, deferred] = collect_requests(2, [])
+    assert Enum.sort(accepted ++ names(fresh) ++ names(deferred)) == Enum.sort(goals)
+    GenServer.stop(ctx)
+  end
+
+  @tag responses: [502, 413, 502]
+  test "transport retries cannot multiply the recovery budget", %{server: server} do
+    sdk = SDK.with_retries(holdout_sdk(server), 1)
+    {:ok, ctx} = SDK.create_context_with(sdk, @units, %Types.ContextData{})
+    for goal <- ~w(a b), do: :ok = Context.track(ctx, goal)
+    assert {:error, "Server error: 502"} = Context.publish(ctx)
+    assert Enum.map(collect_requests(3, []), &names/1) == [~w(a b), ~w(a b), ~w(a)]
+    assert Context.pending(ctx) == 2
+    assert :ok = Context.publish(ctx)
+    assert_received {:request, retry}
+    assert names(retry) == ~w(a b)
+    GenServer.stop(ctx)
+  end
+
+  test "successful batches without a 413 have no recovery cap", %{server: server} do
+    units = Map.new(1..300, &{"unit#{&1}", "u"})
+    {:ok, ctx} = SDK.create_context_with(holdout_sdk(server), units, %Types.ContextData{})
+    goals = Enum.map(1..1000, &Integer.to_string/1)
+    for goal <- goals, do: :ok = Context.track(ctx, goal)
+    assert :ok = Context.publish(ctx)
+    assert Enum.flat_map(collect_requests(34, []), &names/1) == goals
+    assert Context.pending(ctx) == 0
+    GenServer.stop(ctx)
+  end
+
+  defp even_batch?(goals), do: Enum.all?(goals, &(rem(String.to_integer(&1), 2) == 0))
 
   defp names(request) do
     body = Jason.decode!(request.body)
@@ -528,6 +599,9 @@ defmodule ABSmartly.HTTPIntegrationTest do
       cond do
         byte_size(request.body) > 10 * @mib ->
           413
+
+        status == :reject_odd ->
+          if even_batch?(names(request)), do: 200, else: 413
 
         status == :pause ->
           receive do
