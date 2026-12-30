@@ -45,6 +45,7 @@ defmodule ABSmartly.Context do
     pending_waiters: [],
     exposure_count: 0,
     goal_count: 0,
+    deferred: %{},
     # The holdouts covering each covered experiment, by experiment name:
     # `{key, holdouts}`, the HoldoutData sorted by id and their ids and
     # iterations, precomputed so a cached read compares without allocating.
@@ -788,7 +789,16 @@ defmodule ABSmartly.Context do
 
   @impl true
   def handle_call(:publish, _from, state) do
-    with_ready(state, true, fn -> do_publish(state) end)
+    case check_ready(state, true) do
+      :ok ->
+        case do_publish(state) do
+          {{:shutdown, reason}, remaining} -> {:stop, reason, remaining}
+          {reply, remaining} -> {:reply, reply, remaining}
+        end
+
+      error ->
+        {:reply, error, state}
+    end
   end
 
   @impl true
@@ -797,6 +807,9 @@ defmodule ABSmartly.Context do
       {:reply, :ok, state}
     else
       case do_publish(%{state | finalizing: true}) do
+        {{:shutdown, reason}, remaining} ->
+          {:stop, reason, remaining}
+
         {:ok, new_state} ->
           new_state = %{new_state | finalized: true, finalizing: false}
           emit_event(new_state, :finalize, nil)
@@ -1202,7 +1215,8 @@ defmodule ABSmartly.Context do
         %{
           state
           | exposures: Enum.drop(state.exposures, -1),
-            exposure_count: state.exposure_count - 1
+            exposure_count: state.exposure_count - 1,
+            deferred: evict_oldest(state.deferred, "exposures")
         }
       else
         state
@@ -1418,7 +1432,13 @@ defmodule ABSmartly.Context do
     state =
       if state.goal_count >= @max_queue_size do
         Logger.error("Goal queue size limit reached (#{@max_queue_size}), dropping oldest")
-        %{state | goals: Enum.drop(state.goals, -1), goal_count: state.goal_count - 1}
+
+        %{
+          state
+          | goals: Enum.drop(state.goals, -1),
+            goal_count: state.goal_count - 1,
+            deferred: evict_oldest(state.deferred, "goals")
+        }
       else
         state
       end
@@ -1428,14 +1448,6 @@ defmodule ABSmartly.Context do
     state
   end
 
-  # Sends the queued exposures and goals to the publisher. The queues are only
-  # cleared once the publisher accepts them; on any failure they are kept for
-  # the next publish/finalize, an `:error` event is emitted and
-  # `{:error, reason}` is returned. The `:publish` event is emitted only after
-  # the publisher succeeds.
-  #
-  # The GenServer is blocked for the duration of the call, so no events can be
-  # queued in between and the state can be used as-is on either outcome.
   defp do_publish(state) do
     if state.exposures != [] or state.goals != [] do
       event_map = build_publish_event_map(state)
@@ -1447,12 +1459,24 @@ defmodule ABSmartly.Context do
           )
 
           emit_event(state, :publish, event_map)
-          {:ok, %{state | exposures: [], goals: [], exposure_count: 0, goal_count: 0}}
 
-        {:error, reason} ->
-          Logger.error("Failed to publish events, keeping them queued")
+          {:ok,
+           %{
+             state
+             | exposures: [],
+               goals: [],
+               exposure_count: 0,
+               goal_count: 0,
+               deferred: %{}
+           }}
+
+        {{:error, reason}, remaining} ->
+          Logger.error("Failed to publish events, keeping unconfirmed events queued")
           emit_event(state, :error, reason)
-          {{:error, reason}, state}
+          {{:error, reason}, remaining}
+
+        {{:shutdown, _}, _} = shutdown ->
+          shutdown
       end
     else
       {:ok, state}
@@ -1557,17 +1581,29 @@ defmodule ABSmartly.Context do
       {:ok, {:error, _} = error} -> error
       {:ok, other} -> {:error, {:unexpected_fetch_result, other}}
       {:exit, reason} -> {:error, {:exit, reason}}
+      {:shutdown, reason} -> exit(reason)
       nil -> {:error, "Context refresh timed out"}
     end
   end
 
   defp run_publisher(state, event_map) do
     publisher = Map.get(state.sdk_config, :publisher, ABSmartly.DefaultContextPublisher)
+    owner = self()
+    ref = make_ref()
 
     task =
       Task.async(fn ->
         try do
-          call_publisher(publisher, state.sdk_config, event_map)
+          if publisher == ABSmartly.DefaultContextPublisher do
+            HTTP.Client.publish_batches(
+              state.sdk_config,
+              event_map,
+              state.deferred,
+              &send(owner, {ref, &1})
+            )
+          else
+            call_publisher(publisher, state.sdk_config, event_map)
+          end
         rescue
           exception -> {:error, Exception.message(exception)}
         catch
@@ -1575,13 +1611,74 @@ defmodule ABSmartly.Context do
         end
       end)
 
-    await_publisher(task, publish_deadline(state.sdk_config, publisher))
+    result = await_publisher(task, publish_deadline(state.sdk_config, publisher))
+    progress = publish_progress(ref, [])
+
+    case result do
+      :ok -> :ok
+      failure -> {failure, keep_pending(state, progress)}
+    end
   end
 
-  # Waits for the task, but also reacts to the supervisor's shutdown signal (we
-  # trap exits) so in-flight work cannot outlive the child shutdown budget: the
-  # task is killed and the shutdown reason is re-raised so terminate/2 runs its
-  # bounded final publish.
+  defp publish_progress(ref, updates) do
+    receive do
+      {^ref, update} -> publish_progress(ref, [update | updates])
+    after
+      0 -> Enum.reverse(updates)
+    end
+  end
+
+  defp keep_pending(state, []), do: state
+
+  defp keep_pending(state, updates) do
+    last = Enum.max(Map.values(state.deferred), fn -> 0 end)
+
+    {accepted, deferred, _} =
+      Enum.reduce(updates, {MapSet.new(), state.deferred, last}, fn
+        {:accepted, ids}, {accepted, deferred, rank} ->
+          {Enum.into(ids, accepted), deferred, rank}
+
+        {:defer, id}, {accepted, deferred, rank} ->
+          {accepted, Map.put(deferred, id, rank + 1), rank + 1}
+      end)
+
+    {exposures, deferred_exposures} =
+      pending_events("exposures", state.exposures, accepted, deferred)
+
+    {goals, deferred_goals} = pending_events("goals", state.goals, accepted, deferred)
+
+    %{
+      state
+      | exposures: exposures,
+        goals: goals,
+        exposure_count: length(exposures),
+        goal_count: length(goals),
+        deferred: Map.merge(deferred_exposures, deferred_goals)
+    }
+  end
+
+  defp pending_events(key, events, accepted, deferred) do
+    pending =
+      for {event, i} <- Enum.with_index(Enum.reverse(events)),
+          not MapSet.member?(accepted, {key, i}),
+          do: {event, i}
+
+    postponed =
+      for {{_, i}, new_index} <- Enum.with_index(pending),
+          rank = Map.get(deferred, {key, i}),
+          into: %{},
+          do: {{key, new_index}, rank}
+
+    {Enum.reverse(Enum.map(pending, &elem(&1, 0))), postponed}
+  end
+
+  defp evict_oldest(deferred, key) do
+    for {{type, i}, rank} <- deferred,
+        type != key or i > 0,
+        into: %{},
+        do: {{type, if(type == key, do: i - 1, else: i)}, rank}
+  end
+
   defp await_task(%Task{ref: ref, pid: task_pid} = task, timeout) do
     parent = parent_pid()
 
@@ -1596,7 +1693,7 @@ defmodule ABSmartly.Context do
 
         {:EXIT, ^parent, reason} when parent != nil ->
           Task.shutdown(task, :brutal_kill)
-          exit(reason)
+          {:shutdown, reason}
       after
         timeout -> Task.shutdown(task, :brutal_kill)
       end
@@ -1609,6 +1706,7 @@ defmodule ABSmartly.Context do
     case await_task(task, timeout) do
       {:ok, result} -> normalize_publish_result(result)
       {:exit, reason} -> {:error, {:exit, reason}}
+      {:shutdown, _} = shutdown -> shutdown
       nil -> {:error, "Publish timed out"}
     end
   end
@@ -1646,7 +1744,7 @@ defmodule ABSmartly.Context do
         :ok ->
           Logger.info("Successfully published pending data on terminate")
 
-        {:error, _reason} ->
+        {_failure, _remaining} ->
           Logger.error("Failed to publish on terminate")
       end
     end

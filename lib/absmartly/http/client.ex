@@ -76,18 +76,13 @@ defmodule ABSmartly.HTTP.Client do
         timeout \\ @default_timeout,
         application_version \\ nil
       ) do
-    url = "#{endpoint}/context"
     headers = build_headers(api_key, application, environment, application_version)
 
     case Jason.encode(events) do
       {:ok, body} ->
-        request_fn = fn ->
-          HTTPoison.put(url, body, headers, request_options(timeout))
-        end
-
-        case with_retry(request_fn, retries) do
-          {:ok, _response} -> :ok
-          error -> error
+        case put(endpoint, headers, body, retries, timeout) do
+          :too_large -> {:error, "Client error: 413"}
+          result -> result
         end
 
       # The message can quote the offending value, a goal property for example,
@@ -95,6 +90,35 @@ defmodule ABSmartly.HTTP.Client do
       {:error, %Jason.EncodeError{} = error} ->
         Logger.error("Failed to encode events as JSON")
         {:error, "Failed to encode events: #{Exception.message(error)}"}
+    end
+  end
+
+  @doc false
+  def publish_batches(config, events, deferred, progress) do
+    headers =
+      build_headers(
+        config.api_key,
+        config.application,
+        config.environment,
+        Map.get(config, :application_version)
+      )
+
+    publish = fn body, recovering ->
+      retries = if recovering, do: 0, else: config.retries
+      put(config.endpoint, headers, body, retries, config.timeout)
+    end
+
+    ABSmartly.PublishBatches.run(events, deferred, publish, progress)
+  end
+
+  defp put(endpoint, headers, body, retries, timeout) do
+    request = fn ->
+      HTTPoison.put("#{endpoint}/context", body, headers, request_options(timeout))
+    end
+
+    case with_retry(request, retries, 0) do
+      {:ok, _response} -> :ok
+      error -> error
     end
   end
 
@@ -136,7 +160,12 @@ defmodule ABSmartly.HTTP.Client do
     ]
   end
 
-  defp with_retry(request_fn, max_retries, attempt \\ 0)
+  defp with_retry(request_fn, max_retries) do
+    case with_retry(request_fn, max_retries, 0) do
+      :too_large -> {:error, "Client error: 413"}
+      result -> result
+    end
+  end
 
   defp with_retry(request_fn, max_retries, attempt) when max_retries > 10 do
     with_retry(request_fn, 10, attempt)
@@ -151,6 +180,10 @@ defmodule ABSmartly.HTTP.Client do
       {:ok, %HTTPoison.Response{status_code: status}} when status >= 300 and status < 400 ->
         Logger.warning("Redirect received: #{status}")
         {:error, "Redirect received: #{status}"}
+
+      {:ok, %HTTPoison.Response{status_code: 413}} ->
+        Logger.error("Client error: 413")
+        :too_large
 
       {:ok, %HTTPoison.Response{status_code: status}} when status >= 400 and status < 500 ->
         Logger.error("Client error: #{status}")
