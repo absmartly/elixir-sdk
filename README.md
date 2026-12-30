@@ -348,7 +348,7 @@ The ABsmartly SDK supports custom event logging for debugging, analytics, or int
 | `error`    | Context data fails to load, the `refresh/1` fetch fails or its data cannot be installed, or `publish/1` / `finalize/1` fails | Error reason                         |
 | `ready`    | Context turns ready                          | ContextData used to initialize       |
 | `refresh`  | `refresh/2` succeeds                         | ContextData used to refresh          |
-| `publish`  | `publish/1` succeeds                         | Published events data                |
+| `publish`  | The entire publish succeeds. A partial failure emits only `error`, and the next success reports only the events still queued for that attempt. | Published events data |
 | `exposure` | `treatment/2` succeeds on first exposure     | Exposure enqueued for publishing     |
 | `goal`     | `track/2` or `track/3` succeeds              | Goal enqueued for publishing         |
 | `close`    | `finalize/1` succeeds the first time         | `nil`                                |
